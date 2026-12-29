@@ -3,14 +3,14 @@
 `org-relay-gcal` connects Google Calendar API v3 to Org-mode through
 [`org-relay`](https://github.com/cashpw/org-relay) for two-way calendar sync.
 
-- View, edit, create, and cancel Google Calendar events directly in your Org
-  files and Org Agenda over a rolling day window
+- View, edit, create, and cancel Google Calendar events in Org files and Org
+  Agenda over a rolling day window
 - Expand recurring meetings server-side so individual occurrences appear in Org
-  Agenda with zero `RRULE` logic in Emacs, while older headings stay untouched
-- Opt into pull-only mode with `:read-only t` or map location, event link, and
-  video conference URL metadata onto Org properties
+  Agenda without `RRULE` logic in Emacs, while older headings stay untouched
+- Use pull-only mode with `:read-only t` or map locations, event links, and
+  video conference URLs onto Org properties
 - Supply OAuth2 bearer access tokens via a zero-argument function so secrets
-  and token refresh flows stay outside the plugin
+  and token refresh stay outside the plugin
 
 ## Usage
 
@@ -31,14 +31,14 @@ source after `org-relay` loads:
 ```
 
 Pass `:token` as a zero-argument function reading `getenv`, `auth-source`, or a
-token-refresh command so access tokens stay out of your init file and printed
-struct values.
+token-refresh command so tokens stay out of your init file and printed struct
+values.
 
-Run `M-x org-relay-dry-run` to preview planned imports and updates before
-modifying files, then run `M-x org-relay-sync-all` to sync. To sync
-`:LOCATION:` or `:CONFERENCE_URL:` properties alongside the defaults, add
+Run `M-x org-relay-dry-run` to preview imports and updates before modifying
+files, then run `M-x org-relay-sync-all` to sync. Add
 `:owned-fields '(title start end body location)` and
-`:map '(:properties ((location . "LOCATION") (conference-url . "CONFERENCE_URL")))`.
+`:map '(:properties ((location . "LOCATION") (conference-url . "CONFERENCE_URL")))`
+to sync `:LOCATION:` and `:CONFERENCE_URL:` properties alongside the defaults.
 See [`org-relay`](https://github.com/cashpw/org-relay) for the full command
 list and optional `org-trigger-hook` wiring.
 
@@ -48,9 +48,9 @@ list and optional `org-trigger-hook` wiring.
 | :--- | :--- | :--- |
 | `:token` | required | OAuth2 bearer access token string or zero-argument function returning one |
 | `:calendar-id` | `"primary"` | Google Calendar ID to sync (register one source per calendar) |
-| `:days-back` | `7` | Non-negative integer days before today for the rolling window start |
-| `:days-forward` | `30` | Non-negative integer days after today for the rolling window end |
-| `:event-types` | `'("default" "outOfOffice" "fromGmail")` | List of Google `eventType` values sent as `eventTypes=` params, or `nil` for all types |
+| `:days-back` | `7` | Days before today to start the rolling window (non-negative integer) |
+| `:days-forward` | `30` | Days after today to end the rolling window (non-negative integer) |
+| `:event-types` | `'("default" "outOfOffice" "fromGmail")` | List of Google `eventType` values sent as `eventTypes=` parameters, or `nil` for all types |
 | `:read-only` | `nil` | When non-nil, marks the backend read-only and skips remote writes |
 
 ## Requirements
@@ -63,16 +63,16 @@ list and optional `org-trigger-hook` wiring.
 ## Implementation notes
 
 - Pulls paginate `GET /calendars/{id}/events` with `singleEvents=true`,
-  `showDeleted=true`, and local-midnight DST-safe `[timeMin, timeMax)` bounds,
-  returning `:delta` so aged-out Org headings stay untouched with zero extra
-  `GET` calls
-- A disposable `:seen` cursor tracks active in-window `(id start-epoch end-epoch)`
-  bounds and reconciles up to 25 vanished in-window events per pull via `GET`,
+  `showDeleted=true`, and DST-safe `[timeMin, timeMax)` bounds at local
+  midnight, returning `:delta` so aged-out Org headings stay untouched without
+  extra `GET` calls
+- A disposable `:seen` cursor tracks active `(id start-epoch end-epoch)` bounds
+  and reconciles up to 25 vanished in-window events per pull via `GET`,
   carrying overflow tuples forward so bulk deletions converge over consecutive
   syncs
 - Events map to non-TODO Org headings (`owned-fields` defaults to
   `(title start end body)`), populating `status` for read-only import filtering
-  (declined and cancelled invites are skipped by default) and scalar `location`,
+  (skipping declined and cancelled invites by default) and scalar `location`,
   `html-link`, and `conference-url` in item `extras`
 - Non-organizer events, locked events, non-`"default"` event types, and
   `reader`/`freeBusyReader` calendars mark `read-only-fields` as `:all`

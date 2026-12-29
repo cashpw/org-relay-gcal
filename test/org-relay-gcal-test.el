@@ -53,11 +53,15 @@
   (encode-time (list (or second 0) (or minute 0) (or hour 0)
                      day month year nil -1 t)))
 
+(defun org-relay-gcal-test--resp (status &optional body)
+  "Build a mock HTTP response plist with STATUS and optional BODY."
+  (list :status status :headers nil :body (or body "")))
+
 (cl-defun org-relay-gcal-test--event-obj
     (&key (id "ev1")
           (etag "\"etag-1\"")
           (status "confirmed")
-          (summary "Meeting" summary-p)
+          (summary "Meeting")
           description
           location
           html-link
@@ -65,59 +69,45 @@
           end-date
           start-dt
           end-dt
-          (event-type "default" event-type-p)
-          (locked nil locked-p)
-          (organizer '((email . "me@example.com") (self . t)) organizer-p)
+          (event-type "default")
+          locked
+          (organizer '((email . "me@example.com") (self . t)))
           attendees
           conference-data
           hangout-link
           recurring-event-id)
   "Build a Google Calendar v3 event hash table suitable for `json-serialize'."
-  (let ((ht (make-hash-table :test #'equal)))
-    (puthash "kind" "calendar#event" ht)
-    (when id (puthash "id" id ht))
-    (when etag (puthash "etag" etag ht))
-    (when status (puthash "status" status ht))
-    (when (or summary (not summary-p))
-      (when summary (puthash "summary" summary ht)))
-    (when description (puthash "description" description ht))
-    (when location (puthash "location" location ht))
-    (when html-link (puthash "htmlLink" html-link ht))
-    (when (or start-date start-dt)
-      (let ((s (make-hash-table :test #'equal)))
-        (when start-date (puthash "date" start-date s))
-        (when start-dt (puthash "dateTime" start-dt s))
-        (puthash "start" s ht)))
-    (when (or end-date end-dt)
-      (let ((e (make-hash-table :test #'equal)))
-        (when end-date (puthash "date" end-date e))
-        (when end-dt (puthash "dateTime" end-dt e))
-        (puthash "end" e ht)))
-    (when (or event-type (not event-type-p))
-      (when event-type (puthash "eventType" event-type ht)))
-    (when locked-p
-      (puthash "locked" (if (eq locked t) t :false) ht))
-    (when (or organizer (not organizer-p))
-      (when organizer
-        (let ((org-ht (make-hash-table :test #'equal)))
-          (dolist (cell organizer)
-            (puthash (symbol-name (car cell)) (cdr cell) org-ht))
-          (puthash "organizer" org-ht ht))))
-    (when attendees
-      (puthash "attendees"
-               (vconcat
-                (mapcar (lambda (att)
-                          (let ((a (make-hash-table :test #'equal)))
-                            (dolist (cell att)
-                              (puthash (symbol-name (car cell)) (cdr cell) a))
-                            a))
-                        attendees))
-               ht))
-    (when conference-data (puthash "conferenceData" conference-data ht))
-    (when hangout-link (puthash "hangoutLink" hangout-link ht))
-    (when recurring-event-id
-      (puthash "recurringEventId" recurring-event-id ht))
-    ht))
+  (cl-flet ((alist->ht (alist)
+              (let ((sub (make-hash-table :test #'equal)))
+                (dolist (cell alist sub)
+                  (puthash (symbol-name (car cell)) (cdr cell) sub)))))
+    (let ((ht (make-hash-table :test #'equal)))
+      (puthash "kind" "calendar#event" ht)
+      (when id (puthash "id" id ht))
+      (when etag (puthash "etag" etag ht))
+      (when status (puthash "status" status ht))
+      (when summary (puthash "summary" summary ht))
+      (when description (puthash "description" description ht))
+      (when location (puthash "location" location ht))
+      (when html-link (puthash "htmlLink" html-link ht))
+      (when (or start-date start-dt)
+        (puthash "start"
+                 (alist->ht (delq nil (list (when start-date (cons 'date start-date))
+                                            (when start-dt (cons 'dateTime start-dt)))))
+                 ht))
+      (when (or end-date end-dt)
+        (puthash "end"
+                 (alist->ht (delq nil (list (when end-date (cons 'date end-date))
+                                            (when end-dt (cons 'dateTime end-dt)))))
+                 ht))
+      (when event-type (puthash "eventType" event-type ht))
+      (when locked (puthash "locked" locked ht))
+      (when organizer (puthash "organizer" (alist->ht organizer) ht))
+      (when attendees (puthash "attendees" (vconcat (mapcar #'alist->ht attendees)) ht))
+      (when conference-data (puthash "conferenceData" conference-data ht))
+      (when hangout-link (puthash "hangoutLink" hangout-link ht))
+      (when recurring-event-id (puthash "recurringEventId" recurring-event-id ht))
+      ht)))
 
 (defun org-relay-gcal-test--event-json (&rest args)
   "Serialize a Google Calendar v3 event JSON string from keyword ARGS."
@@ -126,27 +116,24 @@
 (cl-defun org-relay-gcal-test--list-json
     (items &key (access-role "owner") next-page-token)
   "Serialize a Google Calendar `events.list' envelope for ITEMS."
-  (let ((ht (make-hash-table :test #'equal)))
-    (puthash "kind" "calendar#events" ht)
-    (when access-role (puthash "accessRole" access-role ht))
-    (puthash "items" (vconcat items) ht)
-    (when next-page-token (puthash "nextPageToken" next-page-token ht))
-    (json-serialize ht)))
+  (json-serialize
+   (delq nil
+         (list '(kind . "calendar#events")
+               (when access-role (cons 'accessRole access-role))
+               (cons 'items (vconcat items))
+               (when next-page-token (cons 'nextPageToken next-page-token))))))
 
 (defun org-relay-gcal-test--error-json (code message &optional reason)
   "Serialize a Google Calendar JSON error response for CODE, MESSAGE, REASON."
-  (let ((err (make-hash-table :test #'equal))
-        (root (make-hash-table :test #'equal)))
-    (puthash "code" code err)
-    (puthash "message" message err)
-    (when reason
-      (let ((item (make-hash-table :test #'equal)))
-        (puthash "domain" "calendar" item)
-        (puthash "reason" reason item)
-        (puthash "message" message item)
-        (puthash "errors" (vector item) err)))
-    (puthash "error" err root)
-    (json-serialize root)))
+  (json-serialize
+   `((error . ,(delq nil
+                     (list (cons 'code code)
+                           (cons 'message message)
+                           (when reason
+                             (cons 'errors
+                                   (vector `((domain . "calendar")
+                                             (reason . ,reason)
+                                             (message . ,message)))))))))))
 
 (defun org-relay-gcal-test--parse-query (qs)
   "Parse raw query string QS into an alist of `(KEY . VAL)' pairs."
@@ -264,11 +251,11 @@ response plist `(:status INT :headers ALIST :body STRING)'."
        (`(,be . ,calls)
         (org-relay-gcal-test--mock-backend
          (lambda (&rest _)
-           (list :status 200 :headers nil
-                 :body (org-relay-gcal-test--event-json
-                        :id "e1"
-                        :start-dt "2026-12-28T10:00:00Z"
-                        :end-dt "2026-12-28T11:00:00Z")))
+           (org-relay-gcal-test--resp
+            200 (org-relay-gcal-test--event-json
+                 :id "e1"
+                 :start-dt "2026-12-28T10:00:00Z"
+                 :end-dt "2026-12-28T11:00:00Z")))
          :token (lambda () (pop seq))))
        (env-be (org-relay-gcal-create
                 :token (lambda () (getenv "ORG_RELAY_GCAL_TEST_SECRET")))))
@@ -307,8 +294,7 @@ response plist `(:status INT :headers ALIST :body STRING)'."
       ((`(,be . ,_calls)
         (org-relay-gcal-test--mock-backend
          (lambda (&rest _)
-           (list :status 200 :headers nil
-                 :body org-relay-gcal-test--recorded-event-json))))
+           (org-relay-gcal-test--resp 200 org-relay-gcal-test--recorded-event-json))))
        (item (org-relay-backend-get be "ev_100")))
     (should (org-relay-test-item-p item
               :remote-id "ev_100"
@@ -400,57 +386,32 @@ response plist `(:status INT :headers ALIST :body STRING)'."
   "Writability evaluates read-only, accessRole, eventType, locked, and organizer.self."
   (let ((rw (org-relay-gcal-create :token "tok"))
         (ro (org-relay-gcal-create :token "tok" :read-only t)))
-    (cl-flet ((ro-fields (be ev role)
+    (cl-flet ((ro-fields (be role &rest ev-args)
                 (org-relay-item-read-only-fields
-                 (org-relay-gcal--event->item be ev role))))
-      (let ((owned-default (org-relay-gcal-test--event-obj
-                            :start-date "2026-12-28" :end-date "2026-12-29")))
-        (should (null (ro-fields rw owned-default "owner")))
-        (should (null (ro-fields rw owned-default "writer")))
-        (should (null (ro-fields rw owned-default nil)))
-        (should (eq (ro-fields ro owned-default "owner") :all))
-        (should (eq (ro-fields rw owned-default "reader") :all))
-        (should (eq (ro-fields rw owned-default "freeBusyReader") :all)))
+                 (org-relay-gcal--event->item
+                  be
+                  (apply #'org-relay-gcal-test--event-obj
+                         :start-date "2026-12-28" :end-date "2026-12-29"
+                         ev-args)
+                  role))))
+      (should (null (ro-fields rw "owner")))
+      (should (null (ro-fields rw "writer")))
+      (should (null (ro-fields rw nil)))
+      (should (eq (ro-fields ro "owner") :all))
+      (should (eq (ro-fields rw "reader") :all))
+      (should (eq (ro-fields rw "freeBusyReader") :all))
       ;; Non-default eventType -> :all; absent eventType -> nil.
-      (should (eq (ro-fields rw (org-relay-gcal-test--event-obj
-                                 :event-type "outOfOffice"
-                                 :start-date "2026-12-28" :end-date "2026-12-29")
-                             "owner")
-                  :all))
-      (should (eq (ro-fields rw (org-relay-gcal-test--event-obj
-                                 :event-type "fromGmail"
-                                 :start-date "2026-12-28" :end-date "2026-12-29")
-                             "owner")
-                  :all))
-      (should (null (ro-fields rw (org-relay-gcal-test--event-obj
-                                   :event-type nil
-                                   :start-date "2026-12-28" :end-date "2026-12-29")
-                               "owner")))
+      (should (eq (ro-fields rw "owner" :event-type "outOfOffice") :all))
+      (should (eq (ro-fields rw "owner" :event-type "fromGmail") :all))
+      (should (null (ro-fields rw "owner" :event-type nil)))
       ;; Locked -> :all; locked:false -> nil.
-      (should (eq (ro-fields rw (org-relay-gcal-test--event-obj
-                                 :locked t
-                                 :start-date "2026-12-28" :end-date "2026-12-29")
-                             "owner")
-                  :all))
-      (should (null (ro-fields rw (org-relay-gcal-test--event-obj
-                                   :locked :false
-                                   :start-date "2026-12-28" :end-date "2026-12-29")
-                               "owner")))
+      (should (eq (ro-fields rw "owner" :locked t) :all))
+      (should (null (ro-fields rw "owner" :locked :false)))
       ;; Organizer present without self:true -> :all; absent organizer -> nil.
-      (should (eq (ro-fields rw (org-relay-gcal-test--event-obj
-                                 :organizer '((email . "boss@example.com"))
-                                 :start-date "2026-12-28" :end-date "2026-12-29")
-                             "owner")
+      (should (eq (ro-fields rw "owner" :organizer '((email . "boss@example.com"))) :all))
+      (should (eq (ro-fields rw "owner" :organizer '((email . "boss@example.com") (self . :false)))
                   :all))
-      (should (eq (ro-fields rw (org-relay-gcal-test--event-obj
-                                 :organizer '((email . "boss@example.com") (self . :false))
-                                 :start-date "2026-12-28" :end-date "2026-12-29")
-                             "owner")
-                  :all))
-      (should (null (ro-fields rw (org-relay-gcal-test--event-obj
-                                   :organizer nil
-                                   :start-date "2026-12-28" :end-date "2026-12-29")
-                               "owner"))))))
+      (should (null (ro-fields rw "owner" :organizer nil))))))
 
 ;;; Section 4: Windowed `:delta' pull, DST bounds, URL encoding, pagination
 
@@ -463,13 +424,13 @@ response plist `(:status INT :headers ALIST :body STRING)'."
         ((page 0)
          (`(,be . ,calls)
           (org-relay-gcal-test--mock-backend
-           (lambda (_method _path _query _headers _body _json)
+           (lambda (&rest _)
              (setq page (1+ page))
-             (list :status 200 :headers nil
-                   :body (if (= page 1)
-                             (org-relay-gcal-test--list-json
-                              nil :next-page-token "tok+1/2=3")
-                           (org-relay-gcal-test--list-json nil))))
+             (org-relay-gcal-test--resp
+              200 (if (= page 1)
+                      (org-relay-gcal-test--list-json
+                       nil :next-page-token "tok+1/2=3")
+                    (org-relay-gcal-test--list-json nil))))
            :calendar-id "team#ops@group.calendar.google.com"
            :days-back 7
            :days-forward 30
@@ -502,8 +463,7 @@ response plist `(:status INT :headers ALIST :body STRING)'."
         ((`(,all-be . ,all-calls)
           (org-relay-gcal-test--mock-backend
            (lambda (&rest _)
-             (list :status 200 :headers nil
-                   :body (org-relay-gcal-test--list-json nil)))
+             (org-relay-gcal-test--resp 200 (org-relay-gcal-test--list-json nil)))
            :event-types nil
            :days-back 7
            :days-forward 7
@@ -526,37 +486,37 @@ response plist `(:status INT :headers ALIST :body STRING)'."
     (pcase-let*
         ((`(,be . ,calls)
           (org-relay-gcal-test--mock-backend
-           (lambda (_method _path query _headers _body _json)
+           (lambda (_method _path query &rest _)
              (pcase (cdr (assoc "pageToken" query))
                ('nil
-                (list :status 200 :headers nil
-                      :body (org-relay-gcal-test--list-json
-                             (list (org-relay-gcal-test--event-obj
-                                    :id "e1" :summary "Old E1"
-                                    :start-dt "2026-12-28T10:00:00Z"
-                                    :end-dt "2026-12-28T11:00:00Z")
-                                   (org-relay-gcal-test--event-obj
-                                    :id "e2" :summary "Active then cancelled"
-                                    :start-dt "2026-12-28T12:00:00Z"
-                                    :end-dt "2026-12-28T13:00:00Z")
-                                   (org-relay-gcal-test--event-obj
-                                    :id "e3" :status "cancelled" :summary nil))
-                             :access-role "reader"
-                             :next-page-token "p2")))
+                (org-relay-gcal-test--resp
+                 200 (org-relay-gcal-test--list-json
+                      (list (org-relay-gcal-test--event-obj
+                             :id "e1" :summary "Old E1"
+                             :start-dt "2026-12-28T10:00:00Z"
+                             :end-dt "2026-12-28T11:00:00Z")
+                            (org-relay-gcal-test--event-obj
+                             :id "e2" :summary "Active then cancelled"
+                             :start-dt "2026-12-28T12:00:00Z"
+                             :end-dt "2026-12-28T13:00:00Z")
+                            (org-relay-gcal-test--event-obj
+                             :id "e3" :status "cancelled" :summary nil))
+                      :access-role "reader"
+                      :next-page-token "p2")))
                ("p2"
-                (list :status 200 :headers nil
-                      :body (org-relay-gcal-test--list-json
-                             (list (org-relay-gcal-test--event-obj
-                                    :id "e1" :summary "New E1"
-                                    :start-dt "2026-12-28T10:00:00Z"
-                                    :end-dt "2026-12-28T11:00:00Z")
-                                   (org-relay-gcal-test--event-obj
-                                    :id "e2" :status "cancelled" :summary nil)
-                                   (org-relay-gcal-test--event-obj
-                                    :id "e3" :summary "Revived E3"
-                                    :start-date "2026-12-29"
-                                    :end-date "2026-12-30"))
-                             :access-role "reader")))))))
+                (org-relay-gcal-test--resp
+                 200 (org-relay-gcal-test--list-json
+                      (list (org-relay-gcal-test--event-obj
+                             :id "e1" :summary "New E1"
+                             :start-dt "2026-12-28T10:00:00Z"
+                             :end-dt "2026-12-28T11:00:00Z")
+                            (org-relay-gcal-test--event-obj
+                             :id "e2" :status "cancelled" :summary nil)
+                            (org-relay-gcal-test--event-obj
+                             :id "e3" :summary "Revived E3"
+                             :start-date "2026-12-29"
+                             :end-date "2026-12-30"))
+                      :access-role "reader")))))))
          (res (org-relay-backend-pull be nil))
          (items (plist-get res :items))
          (seen (plist-get (plist-get res :next-cursor) :seen)))
@@ -574,9 +534,9 @@ response plist `(:status INT :headers ALIST :body STRING)'."
           ((`(,loop-be . ,loop-calls)
             (org-relay-gcal-test--mock-backend
              (lambda (&rest _)
-               (list :status 200 :headers nil
-                     :body (org-relay-gcal-test--list-json
-                            nil :next-page-token "forever")))))
+               (org-relay-gcal-test--resp
+                200 (org-relay-gcal-test--list-json
+                     nil :next-page-token "forever")))))
            (err (should-error (org-relay-backend-pull loop-be nil)
                               :type 'org-relay-source-error)))
         (should (eq (plist-get (cddr err) :reason) :pagination-limit))
@@ -605,24 +565,24 @@ response plist `(:status INT :headers ALIST :body STRING)'."
     (pcase-let*
         ((`(,be . ,calls)
           (org-relay-gcal-test--mock-backend
-           (lambda (_method path _query _headers _body _json)
+           (lambda (_method path &rest _)
              (pcase path
                ("/calendars/primary/events"
-                (list :status 200 :headers nil
-                      :body (org-relay-gcal-test--list-json
-                             (list (org-relay-gcal-test--event-obj
-                                    :id "ev-stay" :summary "Still here"
-                                    :start-dt "2026-12-28T10:00:00Z"
-                                    :end-dt "2026-12-28T11:00:00Z")))))
+                (org-relay-gcal-test--resp
+                 200 (org-relay-gcal-test--list-json
+                      (list (org-relay-gcal-test--event-obj
+                             :id "ev-stay" :summary "Still here"
+                             :start-dt "2026-12-28T10:00:00Z"
+                             :end-dt "2026-12-28T11:00:00Z")))))
                ("/calendars/primary/events/ev-gone"
-                (list :status 404 :headers nil
-                      :body (org-relay-gcal-test--error-json 404 "Not Found")))
+                (org-relay-gcal-test--resp
+                 404 (org-relay-gcal-test--error-json 404 "Not Found")))
                ("/calendars/primary/events/ev-moved"
-                (list :status 200 :headers nil
-                      :body (org-relay-gcal-test--event-json
-                             :id "ev-moved" :summary "Moved to March"
-                             :start-dt "2027-03-10T10:00:00Z"
-                             :end-dt "2027-03-10T11:00:00Z")))
+                (org-relay-gcal-test--resp
+                 200 (org-relay-gcal-test--event-json
+                      :id "ev-moved" :summary "Moved to March"
+                      :start-dt "2027-03-10T10:00:00Z"
+                      :end-dt "2027-03-10T11:00:00Z")))
                (_ (error "Unexpected path %s" path))))))
          (res (org-relay-backend-pull be prior-cursor))
          (next-seen (plist-get (plist-get res :next-cursor) :seen)))
@@ -657,8 +617,7 @@ response plist `(:status INT :headers ALIST :body STRING)'."
           ((`(,be . ,calls)
             (org-relay-gcal-test--mock-backend
              (lambda (&rest _)
-               (list :status 200 :headers nil
-                     :body (org-relay-gcal-test--list-json nil))))))
+               (org-relay-gcal-test--resp 200 (org-relay-gcal-test--list-json nil))))))
         (org-relay-backend-pull be bad-cursor)
         (should (org-relay-test-calls-p (funcall calls) :count 1))))
     ;; Item error (400) on vanished GET is caught and dropped from :seen.
@@ -667,10 +626,9 @@ response plist `(:status INT :headers ALIST :body STRING)'."
           (org-relay-gcal-test--mock-backend
            (lambda (_m path &rest _)
              (if (equal path "/calendars/primary/events")
-                 (list :status 200 :headers nil
-                       :body (org-relay-gcal-test--list-json nil))
-               (list :status 400 :headers nil
-                     :body (org-relay-gcal-test--error-json 400 "Bad id"))))))
+                 (org-relay-gcal-test--resp 200 (org-relay-gcal-test--list-json nil))
+               (org-relay-gcal-test--resp
+                400 (org-relay-gcal-test--error-json 400 "Bad id"))))))
          (cursor (list :calendar-id "primary"
                        :event-types '("default" "outOfOffice" "fromGmail")
                        :seen (list (list "bad-id" in-s in-e))))
@@ -684,10 +642,9 @@ response plist `(:status INT :headers ALIST :body STRING)'."
           (org-relay-gcal-test--mock-backend
            (lambda (_m path &rest _)
              (if (equal path "/calendars/primary/events")
-                 (list :status 200 :headers nil
-                       :body (org-relay-gcal-test--list-json nil))
-               (list :status 500 :headers nil
-                     :body (org-relay-gcal-test--error-json 500 "Backend down"))))))
+                 (org-relay-gcal-test--resp 200 (org-relay-gcal-test--list-json nil))
+               (org-relay-gcal-test--resp
+                500 (org-relay-gcal-test--error-json 500 "Backend down"))))))
          (cursor (list :calendar-id "primary"
                        :event-types '("default" "outOfOffice" "fromGmail")
                        :seen (list (list "ev-1" in-s in-e)))))
@@ -709,10 +666,9 @@ response plist `(:status INT :headers ALIST :body STRING)'."
           (org-relay-gcal-test--mock-backend
            (lambda (_m path &rest _)
              (if (equal path "/calendars/primary/events")
-                 (list :status 200 :headers nil
-                       :body (org-relay-gcal-test--list-json nil))
-               (list :status 404 :headers nil
-                     :body (org-relay-gcal-test--error-json 404 "Not Found"))))))
+                 (org-relay-gcal-test--resp 200 (org-relay-gcal-test--list-json nil))
+               (org-relay-gcal-test--resp
+                404 (org-relay-gcal-test--error-json 404 "Not Found"))))))
          (r1 (org-relay-backend-pull be cursor0))
          (c1 (plist-get r1 :next-cursor))
          (r2 (org-relay-backend-pull be c1))
@@ -737,18 +693,18 @@ response plist `(:status INT :headers ALIST :body STRING)'."
          (lambda (_m path &rest _)
            (pcase path
              ("/calendars/primary/events/ok"
-              (list :status 200 :headers nil
-                    :body (org-relay-gcal-test--event-json
-                           :id "ok" :etag "\"rev-1\"" :summary "Active"
-                           :start-date "2026-12-28" :end-date "2026-12-29")))
+              (org-relay-gcal-test--resp
+               200 (org-relay-gcal-test--event-json
+                    :id "ok" :etag "\"rev-1\"" :summary "Active"
+                    :start-date "2026-12-28" :end-date "2026-12-29")))
              ("/calendars/primary/events/missing"
-              (list :status 404 :headers nil :body "{}"))
+              (org-relay-gcal-test--resp 404 "{}"))
              ("/calendars/primary/events/gone"
-              (list :status 410 :headers nil :body "{}"))
+              (org-relay-gcal-test--resp 410 "{}"))
              ("/calendars/primary/events/cancelled"
-              (list :status 200 :headers nil
-                    :body (org-relay-gcal-test--event-json
-                           :id "cancelled" :status "cancelled" :summary nil))))))))
+              (org-relay-gcal-test--resp
+               200 (org-relay-gcal-test--event-json
+                    :id "cancelled" :status "cancelled" :summary nil))))))))
     (should (org-relay-test-item-p (org-relay-backend-get be "ok")
               :remote-id "ok" :revision "\"rev-1\"" :title "Active"))
     (should (eq (org-relay-backend-get be "missing") :not-found))
@@ -763,16 +719,16 @@ response plist `(:status INT :headers ALIST :body STRING)'."
          (lambda (_m _p _q _h _b json)
            (let ((s (gethash "start" json))
                  (e (gethash "end" json)))
-             (list :status 200 :headers nil
-                   :body (org-relay-gcal-test--event-json
-                          :id "new-1" :etag "\"e-new\""
-                          :summary (gethash "summary" json)
-                          :description (gethash "description" json)
-                          :location (gethash "location" json)
-                          :start-date (gethash "date" s)
-                          :end-date (gethash "date" e)
-                          :start-dt (gethash "dateTime" s)
-                          :end-dt (gethash "dateTime" e))))))))
+             (org-relay-gcal-test--resp
+              200 (org-relay-gcal-test--event-json
+                   :id "new-1" :etag "\"e-new\""
+                   :summary (gethash "summary" json)
+                   :description (gethash "description" json)
+                   :location (gethash "location" json)
+                   :start-date (gethash "date" s)
+                   :end-date (gethash "date" e)
+                   :start-dt (gethash "dateTime" s)
+                   :end-dt (gethash "dateTime" e))))))))
     ;; Validation failures make 0 HTTP calls.
     (let ((err-missing (should-error
                         (org-relay-backend-create
@@ -847,30 +803,30 @@ response plist `(:status INT :headers ALIST :body STRING)'."
         (org-relay-gcal-test--mock-backend
          (lambda (_m _p _q _h _b json)
            (pcase mode
-             (:conflict (list :status 412 :headers nil :body "{}"))
-             (:not-found (list :status 404 :headers nil :body "{}"))
-             (:gone (list :status 410 :headers nil :body "{}"))
+             (:conflict (org-relay-gcal-test--resp 412 "{}"))
+             (:not-found (org-relay-gcal-test--resp 404 "{}"))
+             (:gone (org-relay-gcal-test--resp 410 "{}"))
              (:cancelled
-              (list :status 200 :headers nil
-                    :body (org-relay-gcal-test--event-json
-                           :id "e1" :status "cancelled" :summary nil)))
+              (org-relay-gcal-test--resp
+               200 (org-relay-gcal-test--event-json
+                    :id "e1" :status "cancelled" :summary nil)))
              (:ok
               (let ((s (gethash "start" json))
                     (e (gethash "end" json)))
-                (list :status 200 :headers nil
-                      :body (org-relay-gcal-test--event-json
-                             :id "e1" :etag "\"v2\""
-                             :summary (or (gethash "summary" json) "Sync")
-                             :description (gethash "description" json)
-                             :location (gethash "location" json)
-                             :start-date (and s (not (eq (gethash "date" s) :null))
-                                              (gethash "date" s))
-                             :end-date (and e (not (eq (gethash "date" e) :null))
-                                            (gethash "date" e))
-                             :start-dt (and s (not (eq (gethash "dateTime" s) :null))
-                                            (gethash "dateTime" s))
-                             :end-dt (and e (not (eq (gethash "dateTime" e) :null))
-                                          (gethash "dateTime" e))))))))))
+                (org-relay-gcal-test--resp
+                 200 (org-relay-gcal-test--event-json
+                      :id "e1" :etag "\"v2\""
+                      :summary (or (gethash "summary" json) "Sync")
+                      :description (gethash "description" json)
+                      :location (gethash "location" json)
+                      :start-date (and s (not (eq (gethash "date" s) :null))
+                                       (gethash "date" s))
+                      :end-date (and e (not (eq (gethash "date" e) :null))
+                                     (gethash "date" e))
+                      :start-dt (and s (not (eq (gethash "dateTime" s) :null))
+                                     (gethash "dateTime" s))
+                      :end-dt (and e (not (eq (gethash "dateTime" e) :null))
+                                   (gethash "dateTime" e))))))))))
        (remote-timed (org-relay-item-create
                       :remote-id "e1" :revision "\"v1\"" :title "Sync"
                       :start (org-relay-test-time 2026 12 28 10 0)
@@ -964,33 +920,33 @@ response plist `(:status INT :headers ALIST :body STRING)'."
          (lambda (method path _q _h _b json)
            (pcase (list method path)
              ('(get "/calendars/primary/events/solo")
-              (list :status 200 :headers nil
-                    :body (org-relay-gcal-test--event-json
-                           :id "solo" :start-date "2026-12-28" :end-date "2026-12-29")))
+              (org-relay-gcal-test--resp
+               200 (org-relay-gcal-test--event-json
+                    :id "solo" :start-date "2026-12-28" :end-date "2026-12-29")))
              ('(get "/calendars/primary/events/master_20261229T170000Z")
-              (list :status 200 :headers nil
-                    :body (org-relay-gcal-test--event-json
-                           :id "master_20261229T170000Z"
-                           :recurring-event-id "master"
-                           :start-dt "2026-12-29T17:00:00Z"
-                           :end-dt "2026-12-29T18:00:00Z")))
+              (org-relay-gcal-test--resp
+               200 (org-relay-gcal-test--event-json
+                    :id "master_20261229T170000Z"
+                    :recurring-event-id "master"
+                    :start-dt "2026-12-29T17:00:00Z"
+                    :end-dt "2026-12-29T18:00:00Z")))
              ('(get "/calendars/primary/events/already-404")
-              (list :status 404 :headers nil :body "{}"))
+              (org-relay-gcal-test--resp 404 "{}"))
              ('(get "/calendars/primary/events/already-410")
-              (list :status 410 :headers nil :body "{}"))
+              (org-relay-gcal-test--resp 410 "{}"))
              ('(get "/calendars/primary/events/already-cancelled")
-              (list :status 200 :headers nil
-                    :body (org-relay-gcal-test--event-json
-                           :id "already-cancelled" :status "cancelled" :summary nil)))
+              (org-relay-gcal-test--resp
+               200 (org-relay-gcal-test--event-json
+                    :id "already-cancelled" :status "cancelled" :summary nil)))
              ('(delete "/calendars/primary/events/solo")
-              (list :status write-status :headers nil :body ""))
+              (org-relay-gcal-test--resp write-status))
              ('(patch "/calendars/primary/events/master_20261229T170000Z")
               (should (equal (gethash "status" json) "cancelled"))
-              (list :status write-status :headers nil
-                    :body (if (= write-status 200)
-                              (org-relay-gcal-test--event-json
-                               :id "master_20261229T170000Z" :status "cancelled")
-                            ""))))))))
+              (org-relay-gcal-test--resp
+               write-status
+               (when (= write-status 200)
+                 (org-relay-gcal-test--event-json
+                  :id "master_20261229T170000Z" :status "cancelled")))))))))
     ;; Idempotent on 404, 410, and 200 cancelled (0 write calls).
     (should (eq (org-relay-backend-delete be "already-404") :ok))
     (should (eq (org-relay-backend-delete be "already-410") :ok))
@@ -1041,8 +997,7 @@ response plist `(:status INT :headers ALIST :body STRING)'."
     (pcase-let*
         ((`(,be . ,_calls)
           (org-relay-gcal-test--mock-backend
-           (lambda (&rest _)
-             (list :status resp-status :headers nil :body resp-body))))
+           (lambda (&rest _) (org-relay-gcal-test--resp resp-status resp-body))))
          (item (org-relay-item-create
                 :remote-id "e1" :title "X"
                 :start (org-relay-test-date "2026-12-28"))))
@@ -1136,17 +1091,17 @@ response plist `(:status INT :headers ALIST :body STRING)'."
     (pcase-let*
         ((`(,gcal-be . ,calls)
           (org-relay-gcal-test--mock-backend
-           (lambda (_method path _query _headers _body _json)
+           (lambda (_method path &rest _)
              (if (equal path "/calendars/primary/events")
-                 (list :status 200 :headers nil
-                       :body (org-relay-gcal-test--list-json
-                              (delq nil (mapcar (lambda (id) (gethash id server))
-                                                in-window-list))))
+                 (org-relay-gcal-test--resp
+                  200 (org-relay-gcal-test--list-json
+                       (delq nil (mapcar (lambda (id) (gethash id server))
+                                         in-window-list))))
                (let* ((id (string-remove-prefix "/calendars/primary/events/" path))
                       (ev (gethash id server)))
                  (if ev
-                     (list :status 200 :headers nil :body (json-serialize ev))
-                   (list :status 404 :headers nil :body "{}")))))
+                     (org-relay-gcal-test--resp 200 (json-serialize ev))
+                   (org-relay-gcal-test--resp 404 "{}")))))
            :now-fn (lambda () now))))
       (org-relay-test-with-scenario
           (:files '(("calendar.org" ""))
@@ -1228,10 +1183,9 @@ response plist `(:status INT :headers ALIST :body STRING)'."
                  (lambda (method path _q headers _b json)
                    (pcase (list method path)
                      ('(get "/calendars/primary/events")
-                      (list :status 200 :headers nil
-                            :body (org-relay-gcal-test--list-json (list ev))))
+                      (org-relay-gcal-test--resp 200 (org-relay-gcal-test--list-json (list ev))))
                      ('(get "/calendars/primary/events/mtg-1")
-                      (list :status 200 :headers nil :body (json-serialize ev)))
+                      (org-relay-gcal-test--resp 200 (json-serialize ev)))
                      ('(patch "/calendars/primary/events/mtg-1")
                       (if fail-next-patch-412
                           (progn
@@ -1239,7 +1193,7 @@ response plist `(:status INT :headers ALIST :body STRING)'."
                             (puthash "description" "Remote note added" ev)
                             (setq etag-seq (1+ etag-seq))
                             (puthash "etag" (format "\"rev-%d\"" etag-seq) ev)
-                            (list :status 412 :headers nil :body "{}"))
+                            (org-relay-gcal-test--resp 412 "{}"))
                         (should (equal (cdr (assoc "If-Match" headers))
                                        (gethash "etag" ev)))
                         (maphash
@@ -1255,55 +1209,49 @@ response plist `(:status INT :headers ALIST :body STRING)'."
                          json)
                         (setq etag-seq (1+ etag-seq))
                         (puthash "etag" (format "\"rev-%d\"" etag-seq) ev)
-                        (list :status 200 :headers nil :body (json-serialize ev)))))))))
+                        (org-relay-gcal-test--resp 200 (json-serialize ev)))))))))
             (org-relay-test-with-scenario
                 (:files '(("cal.org" ""))
                  :source-name 'gcal
                  :backend gcal-be)
               (let ((cal (org-relay-test-vault-file vault "cal.org")))
                 (setf (org-relay-source-target source) cal)
-                ;; Import 10:00-10:30 meeting.
-                (should (org-relay-test-report-p (org-relay-sync-source 'gcal)
-                          :clean t :op-counts '(:import 1)))
-                (should (org-relay-test-heading-p (list cal :title "1:1")
-                          :scheduled "<2026-12-28 Mon 10:00-10:30>"))
-                ;; Reschedule via C-c C-s (drops end time -> <2026-12-28 Mon 14:00>).
-                (with-current-buffer (find-file-noselect cal)
-                  (goto-char (point-min))
-                  (re-search-forward "<2026-12-28 Mon 10:00-10:30>")
-                  (replace-match "<2026-12-28 Mon 14:00>")
-                  (save-buffer))
-                (should (org-relay-test-report-p (org-relay-sync-source 'gcal)
-                          :clean t :op-counts '(:update 1)))
-                ;; Backend preserved 30-min duration and core reconciled Org back to 14:00-14:30.
-                (should (org-relay-test-heading-p (list cal :title "1:1")
-                          :scheduled "<2026-12-28 Mon 14:00-14:30>"))
-                ;; Convert timed -> all-day.
-                (with-current-buffer (find-file-noselect cal)
-                  (goto-char (point-min))
-                  (re-search-forward "<2026-12-28 Mon 14:00-14:30>")
-                  (replace-match "<2026-12-29 Tue>")
-                  (save-buffer))
-                (should (org-relay-test-report-p (org-relay-sync-source 'gcal)
-                          :clean t :op-counts '(:update 1)))
-                (should (equal (gethash "date" (gethash "start" ev)) "2026-12-29"))
-                (should (equal (gethash "date" (gethash "end" ev)) "2026-12-30"))
-                ;; Convert all-day -> timed with concurrent 412 (remote added note -> retries cleanly).
-                (setq fail-next-patch-412 t)
-                (with-current-buffer (find-file-noselect cal)
-                  (goto-char (point-min))
-                  (re-search-forward "<2026-12-29 Tue>")
-                  (replace-match "<2026-12-29 Tue 09:00-10:00>")
-                  (save-buffer))
-                (should (org-relay-test-report-p (org-relay-sync-source 'gcal)
-                          :clean t :op-counts '(:update 1)))
-                (should (org-relay-test-heading-p (list cal :title "1:1")
-                          :scheduled "<2026-12-29 Tue 09:00-10:00>"
-                          :body "Remote note added"))
-                ;; Verify PATCH count: 1 (reschedule) + 1 (to all-day) + 2 (412 + retry).
-                (should (org-relay-test-calls-p
-                         (org-relay-test-calls-for (funcall calls) 'patch)
-                         :count 4))))))
+                (cl-flet ((replace-in-cal (from to)
+                            (with-current-buffer (find-file-noselect cal)
+                              (goto-char (point-min))
+                              (re-search-forward from)
+                              (replace-match to)
+                              (save-buffer))))
+                  ;; Import 10:00-10:30 meeting.
+                  (should (org-relay-test-report-p (org-relay-sync-source 'gcal)
+                            :clean t :op-counts '(:import 1)))
+                  (should (org-relay-test-heading-p (list cal :title "1:1")
+                            :scheduled "<2026-12-28 Mon 10:00-10:30>"))
+                  ;; Reschedule via C-c C-s (drops end time -> <2026-12-28 Mon 14:00>).
+                  (replace-in-cal "<2026-12-28 Mon 10:00-10:30>" "<2026-12-28 Mon 14:00>")
+                  (should (org-relay-test-report-p (org-relay-sync-source 'gcal)
+                            :clean t :op-counts '(:update 1)))
+                  ;; Backend preserved 30-min duration and core reconciled Org back to 14:00-14:30.
+                  (should (org-relay-test-heading-p (list cal :title "1:1")
+                            :scheduled "<2026-12-28 Mon 14:00-14:30>"))
+                  ;; Convert timed -> all-day.
+                  (replace-in-cal "<2026-12-28 Mon 14:00-14:30>" "<2026-12-29 Tue>")
+                  (should (org-relay-test-report-p (org-relay-sync-source 'gcal)
+                            :clean t :op-counts '(:update 1)))
+                  (should (equal (gethash "date" (gethash "start" ev)) "2026-12-29"))
+                  (should (equal (gethash "date" (gethash "end" ev)) "2026-12-30"))
+                  ;; Convert all-day -> timed with concurrent 412 (remote added note -> retries cleanly).
+                  (setq fail-next-patch-412 t)
+                  (replace-in-cal "<2026-12-29 Tue>" "<2026-12-29 Tue 09:00-10:00>")
+                  (should (org-relay-test-report-p (org-relay-sync-source 'gcal)
+                            :clean t :op-counts '(:update 1)))
+                  (should (org-relay-test-heading-p (list cal :title "1:1")
+                            :scheduled "<2026-12-29 Tue 09:00-10:00>"
+                            :body "Remote note added"))
+                  ;; Verify PATCH count: 1 (reschedule) + 1 (to all-day) + 2 (412 + retry).
+                  (should (org-relay-test-calls-p
+                           (org-relay-test-calls-for (funcall calls) 'patch)
+                           :count 4)))))))
       (set-time-zone-rule orig-tz))))
 
 (ert-deftest org-relay-gcal-e2e-delete-at-point-and-read-only-guard ()
@@ -1322,19 +1270,18 @@ response plist `(:status INT :headers ALIST :body STRING)'."
            (lambda (method path _q _h _b json)
              (pcase (list method path)
                ('(get "/calendars/primary/events")
-                (list :status 200 :headers nil
-                      :body (org-relay-gcal-test--list-json (list solo rec))))
+                (org-relay-gcal-test--resp 200 (org-relay-gcal-test--list-json (list solo rec))))
                ('(get "/calendars/primary/events/solo-1")
-                (list :status 200 :headers nil :body (json-serialize solo)))
+                (org-relay-gcal-test--resp 200 (json-serialize solo)))
                ('(get "/calendars/primary/events/ser_20261229")
-                (list :status 200 :headers nil :body (json-serialize rec)))
+                (org-relay-gcal-test--resp 200 (json-serialize rec)))
                ('(delete "/calendars/primary/events/solo-1")
-                (list :status 204 :headers nil :body ""))
+                (org-relay-gcal-test--resp 204))
                ('(patch "/calendars/primary/events/ser_20261229")
                 (should (equal (gethash "status" json) "cancelled"))
-                (list :status 200 :headers nil
-                      :body (org-relay-gcal-test--event-json
-                             :id "ser_20261229" :status "cancelled"))))))))
+                (org-relay-gcal-test--resp
+                 200 (org-relay-gcal-test--event-json
+                      :id "ser_20261229" :status "cancelled"))))))))
       (org-relay-test-with-scenario
           (:files '(("cal.org" ""))
            :source-name 'gcal
@@ -1360,8 +1307,7 @@ response plist `(:status INT :headers ALIST :body STRING)'."
           (org-relay-gcal-test--mock-backend
            (lambda (method path &rest _)
              (should (and (eq method 'get) (equal path "/calendars/primary/events")))
-             (list :status 200 :headers nil
-                   :body (org-relay-gcal-test--list-json (list solo))))
+             (org-relay-gcal-test--resp 200 (org-relay-gcal-test--list-json (list solo))))
            :read-only t)))
       (org-relay-test-with-scenario
           (:files '(("cal.org" ""))
@@ -1408,10 +1354,9 @@ response plist `(:status INT :headers ALIST :body STRING)'."
           (org-relay-gcal-test--mock-backend
            (lambda (_m path &rest _)
              (if (equal path "/calendars/primary/events")
-                 (list :status 200 :headers nil
-                       :body (org-relay-gcal-test--list-json
-                              (when present-p events)))
-               (list :status 404 :headers nil :body "{}"))))))
+                 (org-relay-gcal-test--resp
+                  200 (org-relay-gcal-test--list-json (when present-p events)))
+               (org-relay-gcal-test--resp 404 "{}"))))))
       (org-relay-test-with-scenario
           (:files '(("cal.org" ""))
            :source-name 'gcal

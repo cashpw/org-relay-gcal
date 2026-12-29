@@ -75,12 +75,6 @@
 When nil, Emacs's current local timezone is used.  Bind dynamically
 in tests for deterministic behavior.")
 
-(defconst org-relay-gcal--date-regexp
-  (rx bos
-      (group (= 4 digit)) "-" (group (= 2 digit)) "-" (group (= 2 digit))
-      eos)
-  "Regexp matching canonical all-day date strings.")
-
 (defconst org-relay-gcal--rate-limit-reasons
   '("rateLimitExceeded"
     "userRateLimitExceeded"
@@ -88,10 +82,6 @@ in tests for deterministic behavior.")
     "quotaExceeded"
     "calendarUsageLimitsExceeded")
   "Google Calendar API error reasons classified as `:rate-limited' on HTTP 403.")
-
-(defconst org-relay-gcal--read-only-roles
-  '("reader" "freeBusyReader")
-  "Google Calendar `accessRole' values indicating read-only calendar access.")
 
 (cl-defstruct (org-relay-gcal
                (:constructor org-relay-gcal--make)
@@ -155,80 +145,51 @@ NOW-FN overrides `current-time'."
 
 ;;; Section 2: Date, timezone, and DST-safe calendar helpers
 
-(defun org-relay-gcal--local-zone ()
-  "Return normalized local timezone for window and all-day epoch bounds.
-Uses `org-relay-gcal--timezone' when bound, or nil for Emacs's local
-timezone.  Converts numeric offset strings into integer seconds east
-of UTC."
-  (let ((zone org-relay-gcal--timezone))
-    (cond
-     ((null zone) nil)
-     ((or (eq zone t) (equal zone "UTC") (equal zone "Z") (equal zone "z")) t)
-     ((and (stringp zone)
-           (string-match
-            (rx bos (group (in "+-"))
-                (group (= 2 digit)) (opt ":") (group (= 2 digit)) eos)
-            zone))
-      (let ((sign (if (string= (match-string 1 zone) "-") -1 1))
-            (hours (string-to-number (match-string 2 zone)))
-            (mins (string-to-number (match-string 3 zone))))
-        (* sign (+ (* hours 3600) (* mins 60)))))
-     (t zone))))
-
 (defun org-relay-gcal--parse-ymd (ymd)
   "Parse \"YYYY-MM-DD\" string YMD into `(YEAR MONTH DAY)', or nil."
-  (when (and (stringp ymd) (string-match org-relay-gcal--date-regexp ymd))
+  (when (and (stringp ymd)
+             (string-match
+              (rx bos (group (= 4 digit)) "-" (group (= 2 digit))
+                  "-" (group (= 2 digit)) eos)
+              ymd))
     (let ((y (string-to-number (match-string 1 ymd)))
           (m (string-to-number (match-string 2 ymd)))
           (d (string-to-number (match-string 3 ymd))))
       (when (and (<= 1 m 12) (<= 1 d 31))
         (list y m d)))))
 
-(defun org-relay-gcal--ymd-add (year month day delta-days)
-  "Step YEAR MONTH DAY by DELTA-DAYS using DST-safe noon-UTC arithmetic.
+(defun org-relay-gcal--ymd-add (ymd delta-days)
+  "Step `(YEAR MONTH DAY)' list YMD by DELTA-DAYS via noon-UTC arithmetic.
 Return `(YEAR MONTH DAY)'."
   ;; Noon UTC gives a 12-hour margin around midnight so stepping by exact
   ;; 86400-second POSIX days never slips across calendar date boundaries.
-  (let* ((noon (encode-time (list 0 0 12 day month year nil -1 t)))
-         (shifted (time-add noon (* delta-days 86400)))
-         (dec (decode-time shifted t)))
+  (pcase-let* ((`(,y ,m ,d) ymd)
+               (noon (encode-time (list 0 0 12 d m y nil -1 t)))
+               (dec (decode-time (time-add noon (* delta-days 86400)) t)))
     (list (nth 5 dec) (nth 4 dec) (nth 3 dec))))
 
 (defun org-relay-gcal--date-add (ymd delta-days)
   "Add DELTA-DAYS to \"YYYY-MM-DD\" string YMD and return \"YYYY-MM-DD\"."
-  (pcase-let ((`(,y ,m ,d) (org-relay-gcal--parse-ymd ymd)))
-    (when y
-      (pcase-let ((`(,ny ,nm ,nd)
-                   (org-relay-gcal--ymd-add y m d delta-days)))
-        (format "%04d-%02d-%02d" ny nm nd)))))
+  (when-let* ((parsed (org-relay-gcal--parse-ymd ymd)))
+    (apply #'format "%04d-%02d-%02d"
+           (org-relay-gcal--ymd-add parsed delta-days))))
 
-(defun org-relay-gcal--midnight-epoch (year month day zone)
-  "Encode 00:00:00 for YEAR, MONTH, and DAY in ZONE as integer UTC epoch."
-  (time-convert
-   (encode-time (list 0 0 0 day month year nil -1 zone))
-   'integer))
-
-(defun org-relay-gcal--date-midnight-epoch (ymd zone)
-  "Encode \"YYYY-MM-DD\" string YMD at 00:00:00 in ZONE as integer epoch."
-  (pcase-let ((`(,y ,m ,d) (org-relay-gcal--parse-ymd ymd)))
-    (when y
-      (org-relay-gcal--midnight-epoch y m d zone))))
+(defun org-relay-gcal--midnight-epoch (ymd zone)
+  "Encode 00:00:00 for `(YEAR MONTH DAY)' YMD in ZONE as integer UTC epoch."
+  (pcase-let ((`(,y ,m ,d) ymd))
+    (time-convert (encode-time (list 0 0 0 d m y nil -1 zone)) 'integer)))
 
 (defun org-relay-gcal--window-bounds (backend zone)
   "Compute half-open `(WINDOW-START . WINDOW-END)' epoch bounds for BACKEND.
 Encodes local midnight in ZONE using DST-safe calendar arithmetic."
   (let* ((dec (decode-time (funcall (org-relay-gcal-now-fn backend)) zone))
-         (y (nth 5 dec))
-         (m (nth 4 dec))
-         (d (nth 3 dec))
-         (start-ymd (org-relay-gcal--ymd-add
-                     y m d (- (org-relay-gcal-days-back backend))))
-         (end-ymd (org-relay-gcal--ymd-add
-                   y m d (1+ (org-relay-gcal-days-forward backend)))))
+         (today (list (nth 5 dec) (nth 4 dec) (nth 3 dec))))
     (cons (org-relay-gcal--midnight-epoch
-           (nth 0 start-ymd) (nth 1 start-ymd) (nth 2 start-ymd) zone)
+           (org-relay-gcal--ymd-add today (- (org-relay-gcal-days-back backend)))
+           zone)
           (org-relay-gcal--midnight-epoch
-           (nth 0 end-ymd) (nth 1 end-ymd) (nth 2 end-ymd) zone))))
+           (org-relay-gcal--ymd-add today (1+ (org-relay-gcal-days-forward backend)))
+           zone))))
 
 (defun org-relay-gcal--format-utc-rfc3339 (epoch)
   "Format integer UTC EPOCH seconds as an RFC3339 UTC timestamp string."
@@ -243,19 +204,16 @@ Guards on \"T\" presence and `ignore-errors' so bare dates never throw."
 
 ;;; Section 3: Pure inbound and outbound JSON mappers
 
-(defun org-relay-gcal--self-response-status (event)
-  "Return `responseStatus' for the `self: true' attendee in EVENT, or nil."
-  (let ((attendees (gethash "attendees" event)))
-    (when (listp attendees)
-      (cl-loop for att in attendees
-               when (and (hash-table-p att)
-                         (eq (gethash "self" att) t))
-               return (gethash "responseStatus" att)))))
-
 (defun org-relay-gcal--event-status (event)
   "Derive canonical `org-relay-item' status from Google Calendar EVENT."
-  (let ((ev-status (gethash "status" event))
-        (self-resp (org-relay-gcal--self-response-status event)))
+  (let* ((ev-status (gethash "status" event))
+         (attendees (gethash "attendees" event))
+         (self-resp
+          (when (listp attendees)
+            (cl-loop for att in attendees
+                     when (and (hash-table-p att)
+                               (eq (gethash "self" att) t))
+                     return (gethash "responseStatus" att)))))
     (cond
      ((equal ev-status "cancelled") :cancelled)
      ((equal self-resp "declined") :declined)
@@ -265,30 +223,19 @@ Guards on \"T\" presence and `ignore-errors' so bare dates never throw."
      ((equal self-resp "needsAction") :needs-action)
      (t :open))))
 
-(defun org-relay-gcal--normalize-location (loc)
-  "Normalize Google Calendar LOC to a trimmed single-line string, or nil.
-Collapses embedded line breaks into \", \" so property writes never
-trip `:multiline-property'."
-  (when (stringp loc)
-    (let ((trimmed (string-trim loc)))
-      (unless (string-empty-p trimmed)
-        (replace-regexp-in-string "[ \t]*[\r\n]+[ \t]*" ", " trimmed)))))
-
 (defun org-relay-gcal--extract-conference-url (event)
   "Return primary video conference URL from EVENT, or nil.
 Prefers the first \"video\" entry in `conferenceData.entryPoints',
 falling back to `hangoutLink'."
   (let* ((conf (gethash "conferenceData" event))
-         (entries (and (hash-table-p conf) (gethash "entryPoints" conf)))
-         (video-uri
-          (when (listp entries)
-            (cl-loop for ep in entries
-                     when (and (hash-table-p ep)
-                               (equal (gethash "entryPointType" ep) "video"))
-                     for uri = (gethash "uri" ep)
-                     when (and (stringp uri) (not (string-blank-p uri)))
-                     return uri))))
-    (or video-uri
+         (entries (and (hash-table-p conf) (gethash "entryPoints" conf))))
+    (or (when (listp entries)
+          (cl-loop for ep in entries
+                   when (and (hash-table-p ep)
+                             (equal (gethash "entryPointType" ep) "video"))
+                   for uri = (gethash "uri" ep)
+                   when (and (stringp uri) (not (string-blank-p uri)))
+                   return uri))
         (let ((hangout (gethash "hangoutLink" event)))
           (when (and (stringp hangout) (not (string-blank-p hangout)))
             hangout)))))
@@ -299,7 +246,7 @@ ACCESS-ROLE is the top-level `accessRole' from `events.list', or nil."
   (let ((event-type (gethash "eventType" event))
         (organizer (gethash "organizer" event)))
     (when (or (org-relay-gcal-read-only backend)
-              (member access-role org-relay-gcal--read-only-roles)
+              (member access-role '("reader" "freeBusyReader"))
               (and (stringp event-type) (not (string= event-type "default")))
               (eq (gethash "locked" event) t)
               (and (hash-table-p organizer)
@@ -310,49 +257,47 @@ ACCESS-ROLE is the top-level `accessRole' from `events.list', or nil."
   "Parse Google Calendar EVENT `start' and `end' into `(START . END)'."
   (let* ((start-obj (gethash "start" event))
          (end-obj (gethash "end" event))
-         (start-date (and (hash-table-p start-obj) (gethash "date" start-obj)))
-         (start-dt (and (hash-table-p start-obj) (gethash "dateTime" start-obj)))
-         (end-date (and (hash-table-p end-obj) (gethash "date" end-obj)))
-         (end-dt (and (hash-table-p end-obj) (gethash "dateTime" end-obj)))
          (start
-          (cond
-           ((org-relay-gcal--parse-ymd start-date)
-            (cons :date start-date))
-           ((when-let* ((ep (org-relay-gcal--parse-datetime start-dt)))
-              (cons :time ep)))))
+          (when (hash-table-p start-obj)
+            (let ((d (gethash "date" start-obj)))
+              (if (org-relay-gcal--parse-ymd d)
+                  (cons :date d)
+                (when-let* ((ep (org-relay-gcal--parse-datetime
+                                 (gethash "dateTime" start-obj))))
+                  (cons :time ep))))))
          (end
-          (cond
-           ((org-relay-gcal--parse-ymd end-date)
-            (let ((inclusive (org-relay-gcal--date-add end-date -1)))
-              (unless (and (consp start) (eq (car start) :date)
-                           (not (string< (cdr start) inclusive)))
-                (cons :date inclusive))))
-           ((when-let* ((ep (org-relay-gcal--parse-datetime end-dt)))
-              (cons :time ep))))))
+          (when (hash-table-p end-obj)
+            (let ((d (gethash "date" end-obj)))
+              (if (org-relay-gcal--parse-ymd d)
+                  (let ((inclusive (org-relay-gcal--date-add d -1)))
+                    (unless (and (consp start) (eq (car start) :date)
+                                 (not (string< (cdr start) inclusive)))
+                      (cons :date inclusive)))
+                (when-let* ((ep (org-relay-gcal--parse-datetime
+                                 (gethash "dateTime" end-obj))))
+                  (cons :time ep)))))))
     (cons start end)))
 
 (defun org-relay-gcal--event-bounds (event zone)
   "Return `(START-EPOCH . END-EPOCH)' half-open bounds for EVENT in ZONE.
 All-day events encode raw `start.date' and exclusive `end.date' at
 00:00:00 in ZONE.  Return nil when EVENT lacks a valid start."
-  (let* ((start-obj (gethash "start" event))
-         (end-obj (gethash "end" event))
-         (start-date (and (hash-table-p start-obj) (gethash "date" start-obj)))
-         (end-date (and (hash-table-p end-obj) (gethash "date" end-obj)))
-         (start-dt (and (hash-table-p start-obj) (gethash "dateTime" start-obj)))
-         (end-dt (and (hash-table-p end-obj) (gethash "dateTime" end-obj))))
-    (cond
-     ((org-relay-gcal--parse-ymd start-date)
-      (let* ((s (org-relay-gcal--date-midnight-epoch start-date zone))
-             (e-date (if (org-relay-gcal--parse-ymd end-date)
-                         end-date
-                       (org-relay-gcal--date-add start-date 1)))
-             (e (org-relay-gcal--date-midnight-epoch e-date zone)))
-        (when (and s e)
-          (cons s e))))
-     ((when-let* ((s (org-relay-gcal--parse-datetime start-dt)))
-        (let ((e (or (org-relay-gcal--parse-datetime end-dt) s)))
-          (cons s e)))))))
+  (let ((start-obj (gethash "start" event))
+        (end-obj (gethash "end" event)))
+    (when (hash-table-p start-obj)
+      (if-let* ((s-ymd (org-relay-gcal--parse-ymd (gethash "date" start-obj))))
+          (let ((e-ymd (or (and (hash-table-p end-obj)
+                                (org-relay-gcal--parse-ymd
+                                 (gethash "date" end-obj)))
+                           (org-relay-gcal--ymd-add s-ymd 1))))
+            (cons (org-relay-gcal--midnight-epoch s-ymd zone)
+                  (org-relay-gcal--midnight-epoch e-ymd zone)))
+        (when-let* ((s (org-relay-gcal--parse-datetime
+                        (gethash "dateTime" start-obj))))
+          (cons s (or (and (hash-table-p end-obj)
+                           (org-relay-gcal--parse-datetime
+                            (gethash "dateTime" end-obj)))
+                      s)))))))
 
 (defun org-relay-gcal--event->item (backend event access-role)
   "Convert parsed Google Calendar EVENT hash table into an `org-relay-item'.
@@ -364,7 +309,14 @@ top-level `accessRole' string from `events.list', or nil."
        (summary (gethash "summary" event))
        (desc (gethash "description" event))
        (html-link (gethash "htmlLink" event))
-       (location (org-relay-gcal--normalize-location (gethash "location" event)))
+       ;; Collapse line breaks so `:map (:properties ...)' never trips
+       ;; `:multiline-property'.
+       (raw-loc (gethash "location" event))
+       (location (when (stringp raw-loc)
+                   (let ((trimmed (string-trim raw-loc)))
+                     (unless (string-empty-p trimmed)
+                       (replace-regexp-in-string
+                        "[ \t]*[\r\n]+[ \t]*" ", " trimmed)))))
        (conf-url (org-relay-gcal--extract-conference-url event))
        (`(,start . ,end) (org-relay-gcal--parse-event-times event))
        (extras
@@ -387,120 +339,64 @@ top-level `accessRole' string from `events.list', or nil."
      :body (when (and (stringp desc) (not (string-empty-p desc))) desc)
      :extras extras)))
 
-(defun org-relay-gcal--validate-time-range (start end)
-  "Validate canonical START and END before outbound writes.
-Signals `org-relay-item-error' with `:missing-start' when START is
-nil, or `:invalid-range' when types mix or END precedes START."
+(defun org-relay-gcal--encode-time-pair (start end remote-item patch-p)
+  "Validate and encode START and END into `(START-OBJ . END-OBJ)' JSON alists.
+Signals `org-relay-item-error' with `:missing-start' or `:invalid-range'
+on invalid bounds.  When START is timed and END is nil, preserves
+REMOTE-ITEM's timed duration or defaults to 3600 seconds.  When PATCH-P
+is non-nil, includes explicit `:null' keys for the opposite time kind."
   (unless start
     (signal 'org-relay-item-error
             (list "Google Calendar event is missing required start timestamp"
                   :reason :missing-start)))
-  (let ((start-ok (or (and (consp start) (eq (car start) :date)
-                           (org-relay-gcal--parse-ymd (cdr start)))
-                      (and (consp start) (eq (car start) :time)
-                           (integerp (cdr start))))))
-    (unless start-ok
-      (signal 'org-relay-item-error
-              (list (format "Invalid Google Calendar start timestamp: %S" start)
-                    :reason :invalid-range
-                    :start start))))
-  (when end
-    (let ((end-ok (or (and (consp end) (eq (car end) :date)
-                           (org-relay-gcal--parse-ymd (cdr end)))
-                      (and (consp end) (eq (car end) :time)
-                           (integerp (cdr end))))))
-      (unless (and end-ok (eq (car start) (car end)))
-        (signal 'org-relay-item-error
-                (list "Google Calendar start and end timestamps cannot mix date and time"
-                      :reason :invalid-range
-                      :start start
-                      :end end)))
-      (when (if (eq (car start) :date)
-                (string< (cdr end) (cdr start))
-              (< (cdr end) (cdr start)))
-        (signal 'org-relay-item-error
-                (list "Google Calendar event end timestamp precedes start timestamp"
-                      :reason :invalid-range
-                      :start start
-                      :end end))))))
-
-(defun org-relay-gcal--encode-time-pair (start end remote-item patch-p)
-  "Encode validated START and END into `(START-HT . END-HT)' JSON hash tables.
-When START is timed and END is nil, preserves REMOTE-ITEM's timed
-duration (when REMOTE-ITEM is timed) or defaults to 3600 seconds.
-When PATCH-P is non-nil, includes explicit `:null' keys to clear
-opposite date/dateTime fields on `PATCH'."
-  (org-relay-gcal--validate-time-range start end)
-  (let ((start-ht (make-hash-table :test #'equal))
-        (end-ht (make-hash-table :test #'equal)))
-    (if (eq (car start) :date)
-        (let* ((d1 (cdr start))
-               (d2 (org-relay-gcal--date-add (or (and end (cdr end)) d1) 1)))
-          (puthash "date" d1 start-ht)
-          (puthash "date" d2 end-ht)
-          (when patch-p
-            (puthash "dateTime" :null start-ht)
-            (puthash "timeZone" :null start-ht)
-            (puthash "dateTime" :null end-ht)
-            (puthash "timeZone" :null end-ht)))
-      (let* ((s (cdr start))
-             (e (cond
-                 (end (cdr end))
-                 ((and remote-item
-                       (consp (org-relay-item-start remote-item))
-                       (eq (car (org-relay-item-start remote-item)) :time)
-                       (integerp (cdr (org-relay-item-start remote-item)))
-                       (consp (org-relay-item-end remote-item))
-                       (eq (car (org-relay-item-end remote-item)) :time)
-                       (integerp (cdr (org-relay-item-end remote-item))))
-                  (+ s (max 0 (- (cdr (org-relay-item-end remote-item))
-                                 (cdr (org-relay-item-start remote-item))))))
-                 (t (+ s 3600)))))
-        (puthash "dateTime" (org-relay-gcal--format-utc-rfc3339 s) start-ht)
-        (puthash "dateTime" (org-relay-gcal--format-utc-rfc3339 e) end-ht)
-        (when patch-p
-          (puthash "date" :null start-ht)
-          (puthash "date" :null end-ht))))
-    (cons start-ht end-ht)))
-
-(defun org-relay-gcal--build-create-payload (item)
-  "Build Google Calendar `POST' JSON payload hash table from ITEM."
-  (pcase-let* ((`(,start-ht . ,end-ht)
-                (org-relay-gcal--encode-time-pair
-                 (org-relay-item-start item)
-                 (org-relay-item-end item)
-                 nil nil))
-               (ht (make-hash-table :test #'equal))
-               (body (org-relay-item-body item))
-               (loc (org-relay-item-field item 'location)))
-    (puthash "summary" (or (org-relay-item-title item) "") ht)
-    (puthash "start" start-ht ht)
-    (puthash "end" end-ht ht)
-    (when body
-      (puthash "description" body ht))
-    (when loc
-      (puthash "location" loc ht))
-    ht))
-
-(defun org-relay-gcal--build-patch-payload (item remote-item changed-fields)
-  "Build Google Calendar `PATCH' JSON payload from ITEM for CHANGED-FIELDS.
-REMOTE-ITEM supplies prior timed duration when `end' becomes nil."
-  (let ((ht (make-hash-table :test #'equal)))
-    (when (memq 'title changed-fields)
-      (puthash "summary" (or (org-relay-item-title item) "") ht))
-    (when (memq 'body changed-fields)
-      (puthash "description" (or (org-relay-item-body item) "") ht))
-    (when (memq 'location changed-fields)
-      (puthash "location" (or (org-relay-item-field item 'location) "") ht))
-    (when (or (memq 'start changed-fields) (memq 'end changed-fields))
-      (pcase-let ((`(,start-ht . ,end-ht)
-                   (org-relay-gcal--encode-time-pair
-                    (org-relay-item-start item)
-                    (org-relay-item-end item)
-                    remote-item t)))
-        (puthash "start" start-ht ht)
-        (puthash "end" end-ht ht)))
-    ht))
+  (pcase start
+    (`(:date . ,(and (pred org-relay-gcal--parse-ymd) d1))
+     (let ((d2 (pcase end
+                 ('nil d1)
+                 (`(:date . ,(and (pred org-relay-gcal--parse-ymd) d)) d)
+                 (_ (signal 'org-relay-item-error
+                            (list "Google Calendar start and end timestamps cannot mix date and time"
+                                  :reason :invalid-range
+                                  :start start
+                                  :end end))))))
+       (when (string< d2 d1)
+         (signal 'org-relay-item-error
+                 (list "Google Calendar event end timestamp precedes start timestamp"
+                       :reason :invalid-range
+                       :start start
+                       :end end)))
+       (let ((nulls (when patch-p '((dateTime . :null) (timeZone . :null)))))
+         (cons `((date . ,d1) ,@nulls)
+               `((date . ,(org-relay-gcal--date-add d2 1)) ,@nulls)))))
+    (`(:time . ,(and (pred integerp) s))
+     (let ((e (pcase end
+                ('nil (pcase (and remote-item
+                                  (cons (org-relay-item-start remote-item)
+                                        (org-relay-item-end remote-item)))
+                        (`((:time . ,(and (pred integerp) rs))
+                           . (:time . ,(and (pred integerp) re)))
+                         (+ s (max 0 (- re rs))))
+                        (_ (+ s 3600))))
+                (`(:time . ,(and (pred integerp) e-in)) e-in)
+                (_ (signal 'org-relay-item-error
+                           (list "Google Calendar start and end timestamps cannot mix date and time"
+                                 :reason :invalid-range
+                                 :start start
+                                 :end end))))))
+       (when (< e s)
+         (signal 'org-relay-item-error
+                 (list "Google Calendar event end timestamp precedes start timestamp"
+                       :reason :invalid-range
+                       :start start
+                       :end end)))
+       (let ((nulls (when patch-p '((date . :null)))))
+         (cons `((dateTime . ,(org-relay-gcal--format-utc-rfc3339 s)) ,@nulls)
+               `((dateTime . ,(org-relay-gcal--format-utc-rfc3339 e)) ,@nulls)))))
+    (_
+     (signal 'org-relay-item-error
+             (list (format "Invalid Google Calendar start timestamp: %S" start)
+                   :reason :invalid-range
+                   :start start)))))
 
 ;;; Section 4: HTTP transport, token resolution, and error classification
 
@@ -561,15 +457,6 @@ without ever echoing token content."
                       :reason :invalid-token)))
       trimmed)))
 
-(defun org-relay-gcal--encode-query (params)
-  "Encode query PARAMS alist `((KEY . VALUE) ...)' via `url-hexify-string'."
-  (mapconcat (lambda (pair)
-               (concat (url-hexify-string (car pair))
-                       "="
-                       (url-hexify-string (cdr pair))))
-             params
-             "&"))
-
 (defun org-relay-gcal--parse-json (body)
   "Parse JSON string BODY into hash tables and lists, or return nil if blank."
   (when (and (stringp body) (not (string-blank-p body)))
@@ -585,35 +472,26 @@ without ever echoing token content."
                              (error-message-string err))
                      :reason :invalid-json))))))
 
-(defun org-relay-gcal--parse-error-body (body)
-  "Extract `(MESSAGE . REASON)' from Google Calendar HTTP error BODY.
-MESSAGE is a concise non-empty string; REASON is `error.errors[0].reason'
-when present, else nil."
-  (let* ((parsed (ignore-errors (org-relay-gcal--parse-json body)))
-         (err-obj (and (hash-table-p parsed) (gethash "error" parsed)))
-         (msg (cond
-               ((and (hash-table-p err-obj)
-                     (stringp (gethash "message" err-obj))
-                     (not (string-blank-p (gethash "message" err-obj))))
-                (string-trim (gethash "message" err-obj)))
-               ((and (stringp err-obj) (not (string-blank-p err-obj)))
-                (string-trim err-obj))
-               ((and (stringp body) (not (string-blank-p body)))
-                (let ((trimmed (string-trim body)))
-                  (substring trimmed 0 (min (length trimmed) 200))))
-               (t "No error details")))
-         (errors-list (and (hash-table-p err-obj) (gethash "errors" err-obj)))
-         (first-err (and (listp errors-list) (car errors-list)))
-         (raw-reason (and (hash-table-p first-err) (gethash "reason" first-err)))
-         (reason (when (and (stringp raw-reason)
-                            (not (string-blank-p raw-reason)))
-                   raw-reason)))
-    (cons msg reason)))
-
 (defun org-relay-gcal--signal-http-error (op method path status body)
   "Classify and signal HTTP STATUS error for OP on METHOD PATH with BODY."
-  (pcase-let* ((`(,err-msg . ,api-reason)
-                (org-relay-gcal--parse-error-body body))
+  (pcase-let* ((parsed (ignore-errors (org-relay-gcal--parse-json body)))
+               (err-obj (and (hash-table-p parsed) (gethash "error" parsed)))
+               (raw-msg (and (hash-table-p err-obj) (gethash "message" err-obj)))
+               (err-msg (cond
+                         ((and (stringp raw-msg) (not (string-blank-p raw-msg)))
+                          (string-trim raw-msg))
+                         ((and (stringp err-obj) (not (string-blank-p err-obj)))
+                          (string-trim err-obj))
+                         ((and (stringp body) (not (string-blank-p body)))
+                          (let ((trimmed (string-trim body)))
+                            (substring trimmed 0 (min (length trimmed) 200))))
+                         (t "No error details")))
+               (errors-list (and (hash-table-p err-obj) (gethash "errors" err-obj)))
+               (first-err (and (listp errors-list) (car errors-list)))
+               (raw-reason (and (hash-table-p first-err) (gethash "reason" first-err)))
+               (api-reason (when (and (stringp raw-reason)
+                                      (not (string-blank-p raw-reason)))
+                             raw-reason))
                (`(,err-type . ,reason)
                 (cond
                  ((eql status 401)
@@ -652,9 +530,13 @@ via `url-hexify-string'.  HEADERS are extra request headers.  PAYLOAD
 is an Elisp JSON object serialized with `json-serialize'.
 ALLOW-STATUSES lists non-2xx HTTP status codes returned directly."
   (let* ((base (concat org-relay-gcal--api-base path))
-         (qs (when query (org-relay-gcal--encode-query query)))
-         (url (if (and qs (not (string-empty-p qs)))
-                  (concat base "?" qs)
+         (url (if query
+                  (concat base "?"
+                          (mapconcat (lambda (pair)
+                                       (concat (url-hexify-string (car pair))
+                                               "="
+                                               (url-hexify-string (cdr pair))))
+                                     query "&"))
                 base))
          (token (org-relay-gcal--resolve-token backend))
          (body (when payload (json-serialize payload)))
@@ -668,17 +550,21 @@ ALLOW-STATUSES lists non-2xx HTTP status codes returned directly."
          (resp (funcall (org-relay-gcal-http-fn backend)
                         method url req-headers body))
          (status (plist-get resp :status))
-         (resp-headers (plist-get resp :headers))
          (resp-body (plist-get resp :body)))
     (cond
      ((and (integerp status) (memq status allow-statuses))
-      (list :status status :headers resp-headers :body resp-body :data nil))
+      (list :status status :data nil))
      ((and (integerp status) (<= 200 status 299))
-      (list :status status
-            :headers resp-headers
-            :body resp-body
-            :data (unless (= status 204)
-                    (org-relay-gcal--parse-json resp-body))))
+      (if (and (eq op 'delete) (not (eq method 'get)))
+          (list :status status :data nil)
+        (let ((data (unless (= status 204)
+                      (org-relay-gcal--parse-json resp-body))))
+          (unless (hash-table-p data)
+            (signal 'org-relay-source-error
+                    (list (format "Unexpected non-object JSON response from Google Calendar (%s)"
+                                  op)
+                          :reason :invalid-json)))
+          (list :status status :data data))))
      (t
       (org-relay-gcal--signal-http-error op method path status resp-body)))))
 
@@ -712,30 +598,23 @@ Return `:not-found' on HTTP 404, 410, or HTTP 200 with
                 backend op 'get
                 (org-relay-gcal--events-path backend remote-id)
                 :allow-statuses '(404 410)))
-         (status (plist-get resp :status))
          (data (plist-get resp :data)))
-    (cond
-     ((memq status '(404 410)) :not-found)
-     ((not (hash-table-p data))
-      (signal 'org-relay-source-error
-              (list "Unexpected non-object JSON response from Google Calendar"
-                    :reason :invalid-json)))
-     ((equal (gethash "status" data) "cancelled") :not-found)
-     (t data))))
+    (if (or (memq (plist-get resp :status) '(404 410))
+            (equal (gethash "status" data) "cancelled"))
+        :not-found
+      data)))
 
 (defun org-relay-gcal--valid-cursor-p (cursor backend)
   "Return non-nil when CURSOR is a valid plist matching BACKEND's window config."
-  (and (listp cursor)
-       (proper-list-p cursor)
-       (zerop (% (length cursor) 2))
-       (plist-member cursor :calendar-id)
-       (plist-member cursor :event-types)
-       (plist-member cursor :seen)
-       (equal (plist-get cursor :calendar-id)
-              (org-relay-gcal-calendar-id backend))
-       (equal (plist-get cursor :event-types)
-              (org-relay-gcal-event-types backend))
-       (listp (plist-get cursor :seen))))
+  (when-let* ((len (proper-list-p cursor)))
+    (and (zerop (% len 2))
+         (plist-member cursor :event-types)
+         (plist-member cursor :seen)
+         (equal (plist-get cursor :calendar-id)
+                (org-relay-gcal-calendar-id backend))
+         (equal (plist-get cursor :event-types)
+                (org-relay-gcal-event-types backend))
+         (listp (plist-get cursor :seen)))))
 
 (defun org-relay-gcal--list-window-events (backend w-start w-end)
   "Paginate `events.list' on BACKEND over `[W-START, W-END)'.
@@ -767,25 +646,21 @@ event ID to `(EVENT-HASH-TABLE . ACCESS-ROLE)' with last-seen winning."
       (let* ((query (if page-token
                         (append base-query (list (cons "pageToken" page-token)))
                       base-query))
-             (resp (org-relay-gcal--request backend 'pull 'get path :query query))
-             (data (plist-get resp :data)))
-        (unless (hash-table-p data)
-          (signal 'org-relay-source-error
-                  (list "Unexpected non-object JSON response from Google Calendar list"
-                        :reason :invalid-json)))
-        (let ((access-role (gethash "accessRole" data))
-              (raw-items (gethash "items" data))
-              (next-tok (gethash "nextPageToken" data)))
-          (dolist (ev raw-items)
-            (when (hash-table-p ev)
-              (let ((id (gethash "id" ev)))
-                (when (and (stringp id) (not (string-empty-p id)))
-                  (unless (gethash id events-by-id)
-                    (push id id-order))
-                  (puthash id (cons ev access-role) events-by-id)))))
-          (if (and (stringp next-tok) (not (string-empty-p next-tok)))
-              (setq page-token next-tok)
-            (setq done t)))))
+             (data (plist-get (org-relay-gcal--request
+                               backend 'pull 'get path :query query)
+                              :data))
+             (access-role (gethash "accessRole" data))
+             (next-tok (gethash "nextPageToken" data)))
+        (dolist (ev (gethash "items" data))
+          (when (hash-table-p ev)
+            (let ((id (gethash "id" ev)))
+              (when (and (stringp id) (not (string-empty-p id)))
+                (unless (gethash id events-by-id)
+                  (push id id-order))
+                (puthash id (cons ev access-role) events-by-id)))))
+        (if (and (stringp next-tok) (not (string-empty-p next-tok)))
+            (setq page-token next-tok)
+          (setq done t))))
     (cons (nreverse id-order) events-by-id)))
 
 ;;; Section 6: `org-relay-backend' protocol methods
@@ -808,65 +683,54 @@ Uses CURSOR's `:seen' tuples to reconcile up to 25 vanished in-window
 events via `org-relay-backend-get', preserving any overflow tuples for
 subsequent syncs."
   (pcase-let*
-      ((zone (org-relay-gcal--local-zone))
+      ((zone org-relay-gcal--timezone)
        (`(,w-start . ,w-end) (org-relay-gcal--window-bounds backend zone))
        (`(,id-order . ,events-by-id)
         (org-relay-gcal--list-window-events backend w-start w-end))
        (active-items nil)
        (deleted-ids nil)
        (next-seen nil)
-       (active-set (make-hash-table :test #'equal))
-       (deleted-set (make-hash-table :test #'equal)))
+       (extra-items nil)
+       (extra-deleted nil)
+       (overflow-seen nil))
     (dolist (id id-order)
       (pcase-let ((`(,ev . ,access-role) (gethash id events-by-id)))
         (if (equal (gethash "status" ev) "cancelled")
-            (progn
-              (puthash id t deleted-set)
-              (push id deleted-ids))
-          (puthash id t active-set)
+            (push id deleted-ids)
           (push (org-relay-gcal--event->item backend ev access-role)
                 active-items)
           (when-let* ((bounds (org-relay-gcal--event-bounds ev zone)))
             (push (list id (car bounds) (cdr bounds)) next-seen)))))
-    (setq active-items (nreverse active-items)
-          deleted-ids (nreverse deleted-ids)
-          next-seen (nreverse next-seen))
-    (let ((extra-items nil)
-          (extra-deleted nil)
-          (overflow-seen nil))
-      (when (org-relay-gcal--valid-cursor-p cursor backend)
-        (let ((checked (make-hash-table :test #'equal))
-              (reconciled 0))
-          (dolist (entry (plist-get cursor :seen))
-            (pcase entry
-              (`(,(and (pred stringp) id)
-                 ,(and (pred integerp) s)
-                 ,(and (pred integerp) e))
-               (when (and (not (gethash id active-set))
-                          (not (gethash id deleted-set))
-                          (not (gethash id checked))
-                          (> e w-start)
-                          (< s w-end))
-                 (puthash id t checked)
-                 (if (< reconciled org-relay-gcal--max-reconcile-gets)
-                     (progn
-                       (setq reconciled (1+ reconciled))
-                       (condition-case nil
-                           (let ((got (org-relay-backend-get backend id)))
-                             (cond
-                              ((eq got :not-found)
-                               (push id extra-deleted))
-                              ((org-relay-item-p got)
-                               (push got extra-items))))
-                         (org-relay-item-error nil)))
-                   (push (list id s e) overflow-seen))))))))
-      (list :kind :delta
-            :items (append active-items (nreverse extra-items))
-            :deleted-ids (append deleted-ids (nreverse extra-deleted))
-            :next-cursor
-            (list :calendar-id (org-relay-gcal-calendar-id backend)
-                  :event-types (copy-sequence (org-relay-gcal-event-types backend))
-                  :seen (append next-seen (nreverse overflow-seen)))))))
+    (when (org-relay-gcal--valid-cursor-p cursor backend)
+      (let ((reconciled 0))
+        (dolist (entry (plist-get cursor :seen))
+          (pcase entry
+            (`(,(and (pred stringp) id)
+               ,(and (pred integerp) s)
+               ,(and (pred integerp) e))
+             ;; `events-by-id' holds every active and cancelled ID from this
+             ;; pull; mark checked vanished IDs in place to dedup `:seen'.
+             (when (and (not (gethash id events-by-id))
+                        (> e w-start)
+                        (< s w-end))
+               (puthash id t events-by-id)
+               (if (< reconciled org-relay-gcal--max-reconcile-gets)
+                   (progn
+                     (setq reconciled (1+ reconciled))
+                     (condition-case nil
+                         (let ((got (org-relay-backend-get backend id)))
+                           (cond
+                            ((eq got :not-found) (push id extra-deleted))
+                            ((org-relay-item-p got) (push got extra-items))))
+                       (org-relay-item-error nil)))
+                 (push (list id s e) overflow-seen))))))))
+    (list :kind :delta
+          :items (append (nreverse active-items) (nreverse extra-items))
+          :deleted-ids (append (nreverse deleted-ids) (nreverse extra-deleted))
+          :next-cursor
+          (list :calendar-id (org-relay-gcal-calendar-id backend)
+                :event-types (copy-sequence (org-relay-gcal-event-types backend))
+                :seen (append (nreverse next-seen) (nreverse overflow-seen))))))
 
 (cl-defmethod org-relay-backend-get ((backend org-relay-gcal) remote-id)
   "Fetch one event REMOTE-ID from Google Calendar BACKEND."
@@ -878,48 +742,69 @@ subsequent syncs."
 (cl-defmethod org-relay-backend-create ((backend org-relay-gcal) item)
   "Create standalone Google Calendar event ITEM on BACKEND."
   (org-relay-gcal--ensure-writable backend)
-  (let* ((payload (org-relay-gcal--build-create-payload item))
-         (resp (org-relay-gcal--request
-                backend 'create 'post
-                (org-relay-gcal--events-path backend)
-                :query '(("sendUpdates" . "none"))
-                :payload payload))
-         (data (plist-get resp :data)))
-    (unless (hash-table-p data)
-      (signal 'org-relay-source-error
-              (list "Unexpected non-object JSON response from Google Calendar create"
-                    :reason :invalid-json)))
-    (org-relay-gcal--event->item backend data nil)))
+  (pcase-let* ((`(,start-obj . ,end-obj)
+                (org-relay-gcal--encode-time-pair
+                 (org-relay-item-start item)
+                 (org-relay-item-end item)
+                 nil nil))
+               (payload
+                (delq nil
+                      (list (cons 'summary (or (org-relay-item-title item) ""))
+                            (cons 'start start-obj)
+                            (cons 'end end-obj)
+                            (when-let* ((body (org-relay-item-body item)))
+                              (cons 'description body))
+                            (when-let* ((loc (org-relay-item-field item 'location)))
+                              (cons 'location loc)))))
+               (resp (org-relay-gcal--request
+                      backend 'create 'post
+                      (org-relay-gcal--events-path backend)
+                      :query '(("sendUpdates" . "none"))
+                      :payload payload)))
+    (org-relay-gcal--event->item backend (plist-get resp :data) nil)))
 
 (cl-defmethod org-relay-backend-update
     ((backend org-relay-gcal) item remote-item changed-fields)
   "Push CHANGED-FIELDS from ITEM onto REMOTE-ITEM in Google Calendar BACKEND."
   (org-relay-gcal--ensure-writable backend)
-  (let ((payload (org-relay-gcal--build-patch-payload
-                  item remote-item changed-fields)))
-    (if (= (hash-table-count payload) 0)
+  (let ((payload
+         (delq nil
+               (append
+                (list (when (memq 'title changed-fields)
+                        (cons 'summary (or (org-relay-item-title item) "")))
+                      (when (memq 'body changed-fields)
+                        (cons 'description (or (org-relay-item-body item) "")))
+                      (when (memq 'location changed-fields)
+                        (cons 'location
+                              (or (org-relay-item-field item 'location) ""))))
+                (when (or (memq 'start changed-fields)
+                          (memq 'end changed-fields))
+                  (pcase-let ((`(,start-obj . ,end-obj)
+                               (org-relay-gcal--encode-time-pair
+                                (org-relay-item-start item)
+                                (org-relay-item-end item)
+                                remote-item t)))
+                    (list (cons 'start start-obj)
+                          (cons 'end end-obj))))))))
+    (if (null payload)
         remote-item
       (let* ((remote-id (org-relay-item-remote-id remote-item))
              (rev (org-relay-item-revision remote-item))
-             (headers (when (and (stringp rev) (not (string-empty-p rev)))
-                        (list (cons "If-Match" rev))))
              (resp (org-relay-gcal--request
                     backend 'update 'patch
                     (org-relay-gcal--events-path backend remote-id)
                     :query '(("sendUpdates" . "none"))
-                    :headers headers
+                    :headers (when (and (stringp rev) (not (string-empty-p rev)))
+                               (list (cons "If-Match" rev)))
                     :payload payload
                     :allow-statuses '(404 410 412)))
              (status (plist-get resp :status))
              (data (plist-get resp :data)))
         (cond
          ((= status 412) :conflict)
-         ((memq status '(404 410)) :not-found)
-         ((not (hash-table-p data))
-          (signal 'org-relay-source-error
-                  (list "Unexpected non-object JSON response from Google Calendar update"
-                        :reason :invalid-json)))
-         ((equal (gethash "status" data) "cancelled") :not-found)
+         ((or (memq status '(404 410))
+              (equal (gethash "status" data) "cancelled"))
+          :not-found)
          (t (org-relay-gcal--event->item backend data nil)))))))
 
 (cl-defmethod org-relay-backend-delete
@@ -934,25 +819,15 @@ already-deleted or cancelled events as `:ok'."
         :ok
       (let* ((rec-id (gethash "recurringEventId" raw))
              (recurring-p (and (stringp rec-id) (not (string-empty-p rec-id))))
-             (headers (when (and (stringp revision)
-                                 (not (string-empty-p revision)))
-                        (list (cons "If-Match" revision))))
-             (path (org-relay-gcal--events-path backend remote-id))
-             (resp
-              (if recurring-p
-                  (let ((payload (make-hash-table :test #'equal)))
-                    (puthash "status" "cancelled" payload)
-                    (org-relay-gcal--request
-                     backend 'delete 'patch path
-                     :query '(("sendUpdates" . "none"))
-                     :headers headers
-                     :payload payload
-                     :allow-statuses '(404 410 412)))
-                (org-relay-gcal--request
-                 backend 'delete 'delete path
-                 :query '(("sendUpdates" . "none"))
-                 :headers headers
-                 :allow-statuses '(404 410 412)))))
+             (resp (org-relay-gcal--request
+                    backend 'delete (if recurring-p 'patch 'delete)
+                    (org-relay-gcal--events-path backend remote-id)
+                    :query '(("sendUpdates" . "none"))
+                    :headers (when (and (stringp revision)
+                                        (not (string-empty-p revision)))
+                               (list (cons "If-Match" revision)))
+                    :payload (when recurring-p '((status . "cancelled")))
+                    :allow-statuses '(404 410 412))))
         (when (= (plist-get resp :status) 412)
           (signal 'org-relay-item-error
                   (list (format "Google Calendar revision conflict deleting event `%s'"

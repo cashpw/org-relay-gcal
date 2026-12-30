@@ -314,7 +314,8 @@ response plist `(:status INT :headers ALIST :body STRING)'."
     (should (equal (org-relay-item-field item 'html-link)
                    "https://www.google.com/calendar/event?eid=ev100"))
     (should (equal (org-relay-item-field item 'conference-url)
-                   "https://meet.google.com/abc-defg-hij"))))
+                   "https://meet.google.com/abc-defg-hij"))
+    (should (eql (org-relay-item-field item 'attendee-count) 2))))
 
 (ert-deftest org-relay-gcal-maps-all-day-blank-title-hangout-and-guards ()
   "All-day exclusive ends, blank summary fallback, hangoutLink, and bare dateTime guard work."
@@ -355,6 +356,71 @@ response plist `(:status INT :headers ALIST :body STRING)'."
     (should (org-relay-test-item-p bare-dt
               :start nil
               :end nil))))
+
+(ert-deftest org-relay-gcal-attendee-count-excludes-resources ()
+  "Inbound `attendee-count' counts non-resource hash tables and stays read-only outbound."
+  (let ((be (org-relay-gcal-create :token "tok")))
+    (cl-flet ((from-json (json)
+                (org-relay-gcal--event->item
+                 be (org-relay-gcal--parse-json json) nil)))
+      ;; Solo event without "attendees" always records (attendee-count . 0).
+      (let ((solo (from-json (org-relay-gcal-test--event-json
+                              :id "solo"
+                              :start-date "2026-12-28"
+                              :end-date "2026-12-29"))))
+        (should (equal (assq 'attendee-count (org-relay-item-extras solo))
+                       '(attendee-count . 0)))
+        (should (eql (org-relay-item-field solo 'attendee-count) 0)))
+      ;; 2 people (one explicit resource:false) + 1 conference room (resource:true) -> 2.
+      (let ((multi (from-json
+                    (org-relay-gcal-test--event-json
+                     :id "multi"
+                     :start-date "2026-12-28"
+                     :end-date "2026-12-29"
+                     :attendees '(((email . "a@example.com") (responseStatus . "accepted"))
+                                  ((email . "b@example.com") (resource . :false))
+                                  ((email . "room-1@resource.calendar.google.com")
+                                   (resource . t)))))))
+        (should (eql (org-relay-item-field multi 'attendee-count) 2)))
+      ;; 1 self + 1 conference room -> 1.
+      (let ((self-and-room
+             (from-json
+              (org-relay-gcal-test--event-json
+               :id "self-room"
+               :start-date "2026-12-28"
+               :end-date "2026-12-29"
+               :attendees '(((email . "me@example.com") (self . t)
+                             (responseStatus . "accepted"))
+                            ((email . "room-2@resource.calendar.google.com")
+                             (resource . t)))))))
+        (should (eql (org-relay-item-field self-and-room 'attendee-count) 1)))
+      ;; Non-hash-table entries in "attendees" are ignored cleanly.
+      (let ((malformed
+             (from-json
+              "{\"id\":\"m1\",\"status\":\"confirmed\",\"summary\":\"Mixed\",\"start\":{\"date\":\"2026-12-28\"},\"end\":{\"date\":\"2026-12-29\"},\"attendees\":[null,\"bad\",{\"email\":\"a@example.com\"},{\"email\":\"room@example.com\",\"resource\":true}]}")))
+        (should (eql (org-relay-item-field malformed 'attendee-count) 1)))))
+  ;; Outbound create/update never send "attendees" and update short-circuits on attendee-count.
+  (pcase-let*
+      ((`(,be . ,calls)
+        (org-relay-gcal-test--mock-backend
+         (lambda (&rest _)
+           (org-relay-gcal-test--resp
+            200 (org-relay-gcal-test--event-json
+                 :id "ev-out"
+                 :start-date "2026-12-28"
+                 :end-date "2026-12-29")))))
+       (item (org-relay-item-create
+              :remote-id "ev-out"
+              :revision "\"v1\""
+              :title "Focus"
+              :start (org-relay-test-date "2026-12-28")
+              :extras '((attendee-count . 3)))))
+    (should (org-relay-item-p (org-relay-backend-create be item)))
+    (should (eq (org-relay-backend-update be item item '(attendee-count)) item))
+    (should (org-relay-test-calls-p (funcall calls)
+              :count 1
+              :nth '(0 :method post
+                       :json-keys (:set ("summary" "start" "end")))))))
 
 (ert-deftest org-relay-gcal-status-precedence-from-event-and-self-attendee ()
   "Event status and self attendee responseStatus follow exact precedence rules."

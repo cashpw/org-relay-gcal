@@ -318,13 +318,22 @@ top-level `accessRole' string from `events.list', or nil."
                        (replace-regexp-in-string
                         "[ \t]*[\r\n]+[ \t]*" ", " trimmed)))))
        (conf-url (org-relay-gcal--extract-conference-url event))
+       (attendees (gethash "attendees" event))
+       (attendee-count
+        (if (or (proper-list-p attendees) (vectorp attendees))
+            (cl-count-if (lambda (att)
+                           (and (hash-table-p att)
+                                (not (eq (gethash "resource" att) t))))
+                         attendees)
+          0))
        (`(,start . ,end) (org-relay-gcal--parse-event-times event))
        (extras
         (delq nil
               (list (when location (cons 'location location))
                     (when (and (stringp html-link) (not (string-blank-p html-link)))
                       (cons 'html-link html-link))
-                    (when conf-url (cons 'conference-url conf-url))))))
+                    (when conf-url (cons 'conference-url conf-url))
+                    (cons 'attendee-count attendee-count)))))
     (org-relay-item-create
      :remote-id (when (and (stringp id) (not (string-empty-p id))) id)
      :revision (when (and (stringp etag) (not (string-empty-p etag))) etag)

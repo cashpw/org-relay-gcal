@@ -73,7 +73,9 @@ list and optional `org-trigger-hook` wiring.
 - Events map to non-TODO Org headings (`owned-fields` defaults to
   `(title start end body)`), populating `status` for read-only import filtering
   (skipping declined and cancelled invites by default) and scalar `location`,
-  `html-link`, and `conference-url` in item `extras`
+  `html-link`, `conference-url`, and `attendee-count` (integer count of
+  attendees excluding rooms and resources, `0` for solo events) in item
+  `extras`
 - Non-organizer events, locked events, non-`"default"` event types, and
   `reader`/`freeBusyReader` calendars mark `read-only-fields` as `:all`
 - All writes pass `sendUpdates=none`; partial updates send `If-Match` with

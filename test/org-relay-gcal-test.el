@@ -1524,6 +1524,839 @@ response plist `(:status INT :headers ALIST :body STRING)'."
         (should-not (string-search "ya29.plz-secret-tok"
                                    (prin1-to-string err)))))))
 
+;;; Section 10: Token caching, thunk errors, timeouts, and async backend
+
+(cl-defun org-relay-gcal-test--mock-async-backend
+    (handler &key (token "test-gcal-token")
+             (calendar-id "primary")
+             (days-back 7)
+             (days-forward 30)
+             (event-types '("default" "outOfOffice" "fromGmail"))
+             (read-only nil)
+             (now (org-relay-gcal-test--utc-time 2026 12 28 12 0 0))
+             now-fn)
+  "Create `(BACKEND . GET-CALLS)' wired to recording `:async-http-fn' HANDLER.
+HANDLER receives `(METHOD PATH QUERY HEADERS BODY ON-SUCCESS ON-ERROR)'
+and returns a cancel thunk or nil."
+  (let ((calls nil))
+    (cons
+     (org-relay-gcal-create
+      :token token
+      :calendar-id calendar-id
+      :days-back days-back
+      :days-forward days-forward
+      :event-types event-types
+      :read-only read-only
+      :now-fn (or now-fn (lambda () now))
+      :http-fn (lambda (&rest _)
+                 (error "Unexpected sync :http-fn call in async test"))
+      :async-http-fn
+      (lambda (method req-url headers body on-success on-error)
+        (should (string-prefix-p "https://www.googleapis.com/calendar/v3/"
+                                 req-url))
+        (let* ((pq (url-path-and-query (url-generic-parse-url req-url)))
+               (full-path (car pq))
+               (path (string-remove-prefix "/calendar/v3" full-path))
+               (raw-qs (cdr pq))
+               (query (org-relay-gcal-test--parse-query raw-qs)))
+          (push (list :method method
+                      :url req-url
+                      :path path
+                      :raw-query raw-qs
+                      :query query
+                      :headers headers
+                      :authorization (cdr (assoc "Authorization" headers))
+                      :body body)
+                calls)
+          (funcall handler method path query headers body on-success on-error))))
+     (lambda () (reverse calls)))))
+
+(ert-deftest org-relay-gcal-create-validates-async-http-fn ()
+  "Constructor validates `:async-http-fn' and defaults it to nil."
+  (should-error (org-relay-gcal-create :token "tok" :async-http-fn 'not-a-fn))
+  (should-error (org-relay-gcal-create :token "tok" :async-http-fn "fn"))
+  (let* ((default-be (org-relay-gcal-create :token "tok"))
+         (fn (lambda (&rest _) nil))
+         (custom-be (org-relay-gcal-create :token "tok" :async-http-fn fn)))
+    (should (null (org-relay-gcal-async-http-fn default-be)))
+    (should (eq (org-relay-gcal-async-http-fn custom-be) fn))))
+
+(ert-deftest org-relay-gcal-token-caching-per-run-vs-standalone-and-no-leak ()
+  "Run-scoped token caching evaluates once per run without leaking in `prin1-to-string'."
+  (let* ((org-relay-gcal--timezone "UTC")
+         (tok-calls 0)
+         (fail-pull nil)
+         (fail-delete-412 nil)
+         (in-s (cdr (org-relay-test-time 2026 12 28 10 0)))
+         (in-e (cdr (org-relay-test-time 2026 12 28 11 0)))
+         (cursor (list :calendar-id "primary"
+                       :event-types '("default" "outOfOffice" "fromGmail")
+                       :seen (list (list "v1" in-s in-e)
+                                   (list "v2" in-s in-e)))))
+    (pcase-let*
+        ((`(,be . ,calls)
+          (org-relay-gcal-test--mock-backend
+           (lambda (method path query &rest _)
+             (pcase (list method path)
+               ('(get "/calendars/primary/events")
+                (cond
+                 (fail-pull
+                  (org-relay-gcal-test--resp 500 "boom"))
+                 ((null (cdr (assoc "pageToken" query)))
+                  (org-relay-gcal-test--resp
+                   200 (org-relay-gcal-test--list-json
+                        nil :next-page-token "p2")))
+                 (t
+                  (org-relay-gcal-test--resp
+                   200 (org-relay-gcal-test--list-json nil)))))
+               ('(get "/calendars/primary/events/v1")
+                (org-relay-gcal-test--resp 404 "{}"))
+               ('(get "/calendars/primary/events/v2")
+                (org-relay-gcal-test--resp 404 "{}"))
+               ('(get "/calendars/primary/events/e1")
+                (org-relay-gcal-test--resp
+                 200 (org-relay-gcal-test--event-json
+                      :id "e1" :start-date "2026-12-28" :end-date "2026-12-29")))
+               ('(delete "/calendars/primary/events/e1")
+                (org-relay-gcal-test--resp (if fail-delete-412 412 204)))))
+           :token (lambda ()
+                    (setq tok-calls (1+ tok-calls))
+                    (format "ya29.run-secret-%d" tok-calls)))))
+      ;; Explicit begin-run/end-run caches across multiple gets without leaking on struct.
+      (let* ((process-environment
+              (cons "ORG_RELAY_GCAL_RUN_SECRET=ya29.cached-env-secret"
+                    process-environment))
+             (clean-be
+              (org-relay-gcal-create
+               :token (lambda () (getenv "ORG_RELAY_GCAL_RUN_SECRET"))
+               :http-fn (lambda (&rest _)
+                          (org-relay-gcal-test--resp
+                           200 (org-relay-gcal-test--event-json
+                                :id "e1"
+                                :start-date "2026-12-28"
+                                :end-date "2026-12-29"))))))
+        (org-relay-backend-begin-run clean-be)
+        (unwind-protect
+            (progn
+              (should (org-relay-item-p (org-relay-backend-get clean-be "e1")))
+              (should (equal (gethash clean-be org-relay-gcal--run-tokens)
+                             "ya29.cached-env-secret"))
+              (should-not (string-search "ya29.cached-env-secret"
+                                         (prin1-to-string clean-be))))
+          (org-relay-backend-end-run clean-be))
+        (should (null (gethash clean-be org-relay-gcal--run-tokens))))
+      (org-relay-backend-begin-run be)
+      (unwind-protect
+          (progn
+            (should (org-relay-item-p (org-relay-backend-get be "e1")))
+            (should (org-relay-item-p (org-relay-backend-get be "e1")))
+            (should (= tok-calls 1)))
+        (org-relay-backend-end-run be))
+      (should (null (gethash be org-relay-gcal--run-tokens)))
+      ;; Standalone gets rotate on every call.
+      (should (org-relay-item-p (org-relay-backend-get be "e1")))
+      (should (org-relay-item-p (org-relay-backend-get be "e1")))
+      (should (= tok-calls 3))
+      ;; Standalone pull caches across 2 pages + 2 vanish reconcile gets (4 HTTP, 1 thunk call).
+      (let ((res (org-relay-backend-pull be cursor)))
+        (should (equal (plist-get res :deleted-ids) '("v1" "v2")))
+        (should (= tok-calls 4))
+        (should (null (gethash be org-relay-gcal--run-tokens))))
+      ;; Standalone pull cleans up run-tokens on error too.
+      (setq fail-pull t)
+      (should-error (org-relay-backend-pull be nil) :type 'org-relay-source-error)
+      (should (= tok-calls 5))
+      (should (null (gethash be org-relay-gcal--run-tokens)))
+      (setq fail-pull nil)
+      ;; Standalone delete caches across GET + DELETE (2 HTTP, 1 thunk call) and cleans up on 412.
+      (should (eq (org-relay-backend-delete be "e1") :ok))
+      (should (= tok-calls 6))
+      (should (null (gethash be org-relay-gcal--run-tokens)))
+      (setq fail-delete-412 t)
+      (should-error (org-relay-backend-delete be "e1" "\"rev\"")
+                    :type 'org-relay-item-error)
+      (should (= tok-calls 7))
+      (should (null (gethash be org-relay-gcal--run-tokens)))
+      ;; Verify exact Authorization headers across all 13 HTTP calls.
+      (should (org-relay-test-calls-p (funcall calls)
+                :count 13
+                :nth '(0 :authorization "Bearer ya29.run-secret-1")
+                :nth '(1 :authorization "Bearer ya29.run-secret-1")
+                :nth '(2 :authorization "Bearer ya29.run-secret-2")
+                :nth '(3 :authorization "Bearer ya29.run-secret-3")
+                :nth '(4 :authorization "Bearer ya29.run-secret-4")
+                :nth '(7 :authorization "Bearer ya29.run-secret-4")
+                :nth '(9 :authorization "Bearer ya29.run-secret-6")
+                :nth '(10 :authorization "Bearer ya29.run-secret-6"))))))
+
+(ert-deftest org-relay-gcal-token-thunk-errors-wrap-as-auth-without-secret-leak ()
+  "Token thunk errors wrap into `org-relay-source-error' (`:reason :auth') without leaking secrets."
+  ;; Generic error with secret text in message.
+  (pcase-let*
+      ((`(,be . ,calls)
+        (org-relay-gcal-test--mock-backend
+         (lambda (&rest _) (error "Should not call HTTP"))
+         :token (lambda ()
+                  (error "OAuth refresh failed for ya29.super-secret-xyz"))))
+       (err (should-error (org-relay-backend-get be "e1")
+                          :type 'org-relay-source-error))
+       (rendered (prin1-to-string err)))
+    (should (eq (plist-get (cddr err) :reason) :auth))
+    (should (org-relay-test-calls-p (funcall calls) :count 0))
+    (should-not (string-search "ya29.super-secret-xyz" rendered)))
+  ;; File-missing error with secret path.
+  (pcase-let*
+      ((`(,be . ,_calls)
+        (org-relay-gcal-test--mock-backend
+         (lambda (&rest _) (error "Should not call HTTP"))
+         :token (lambda ()
+                  (signal 'file-missing
+                          '("Opening input file" "No such file"
+                            "/home/user/.secret-oauth-token")))))
+       (err (should-error (org-relay-backend-get be "e1")
+                          :type 'org-relay-source-error))
+       (rendered (prin1-to-string err)))
+    (should (eq (plist-get (cddr err) :reason) :auth))
+    (should-not (string-search ".secret-oauth-token" rendered)))
+  ;; Explicit org-relay-source-error from thunk is preserved verbatim.
+  (pcase-let*
+      ((`(,be . ,_calls)
+        (org-relay-gcal-test--mock-backend
+         (lambda (&rest _) (error "Should not call HTTP"))
+         :token (lambda ()
+                  (signal 'org-relay-source-error
+                          (list "Re-authenticate calendar" :reason :auth)))))
+       (err (should-error (org-relay-backend-get be "e1")
+                          :type 'org-relay-source-error)))
+    (should (equal (cadr err) "Re-authenticate calendar"))
+    (should (eq (plist-get (cddr err) :reason) :auth)))
+  ;; Async pull-async routes thunk errors to on-error and cleans up run-tokens.
+  (pcase-let*
+      ((got-err nil)
+       (`(,be . ,calls)
+        (org-relay-gcal-test--mock-async-backend
+         (lambda (&rest _) (error "Should not call async HTTP"))
+         :token (lambda () (error "Bearer ya29.async-secret-leak")))))
+    (org-relay-backend-pull-async
+     be nil
+     (lambda (_) (ert-fail "Expected on-error"))
+     (lambda (err) (setq got-err err)))
+    (should (eq (car got-err) 'org-relay-source-error))
+    (should (eq (plist-get (cddr got-err) :reason) :auth))
+    (should-not (string-search "ya29.async-secret-leak" (prin1-to-string got-err)))
+    (should (org-relay-test-calls-p (funcall calls) :count 0))
+    (should (null (gethash be org-relay-gcal--run-tokens)))))
+
+(ert-deftest org-relay-gcal-plz-adapter-timeouts-noquery-and-sanitized-generic-error ()
+  "Sync `plz' adapter sets timeouts/`:noquery' and sanitizes generic `plz' errors."
+  (skip-unless (require 'plz nil t))
+  (let ((captured nil))
+    (cl-letf (((symbol-function 'plz)
+               (lambda (method url &rest args)
+                 (setq captured (list :method method :url url :args args))
+                 (make-plz-response :version 1.1 :status 200
+                                    :headers nil :body "{}"))))
+      (org-relay-gcal--plz-request
+       'get "https://www.googleapis.com/calendar/v3/calendars/primary/events"
+       '(("Authorization" . "Bearer ya29.sync-tok")) nil)
+      (let ((args (plist-get captured :args)))
+        (should (eql (plist-get args :connect-timeout) 5))
+        (should (eql (plist-get args :timeout) 30))
+        (should (eq (plist-get args :noquery) t))
+        (should (eq (plist-get args :as) 'response))
+        (should (eq (plist-get args :then) 'sync)))))
+  ;; Generic error from `plz' (e.g. sentinel error containing ARGS/Authorization) is sanitized.
+  (let ((be (org-relay-gcal-create :token "ya29.generic-err-secret")))
+    (cl-letf (((symbol-function 'plz)
+               (lambda (_m _u &rest args)
+                 (error "Plz: NO RESULT FROM PROCESS:p  ARGS:%S" args))))
+      (let* ((err (should-error (org-relay-backend-get be "e1")
+                                :type 'org-relay-source-error))
+             (rendered (prin1-to-string err)))
+        (should (eq (plist-get (cddr err) :reason) :transport))
+        (should-not (string-search "ya29.generic-err-secret" rendered))
+        (should-not (string-search "Authorization" rendered))))))
+
+(ert-deftest org-relay-gcal-plz-adapter-async-success-else-errors-and-cancel ()
+  "Async `plz' adapter handles options, `:then', `:else' HTTP/curl errors, generic errors, and P0-6 cancel."
+  (skip-unless (require 'plz nil t))
+  ;; 1. Options check, UTF-8 binary body, and :then delivery.
+  (let ((captured nil)
+        (got-resp nil)
+        (payload "{\"summary\":\"Café\"}"))
+    (cl-letf (((symbol-function 'plz)
+               (lambda (method url &rest args)
+                 (setq captured (list :method method :url url :args args))
+                 (funcall (plist-get args :then)
+                          (make-plz-response :version 1.1 :status 200
+                                             :headers '((etag . "\"1\""))
+                                             :body "{\"id\":\"e1\"}"))
+                 nil)))
+      (should (null (org-relay-gcal--plz-request-async
+                     'patch
+                     "https://www.googleapis.com/calendar/v3/calendars/primary/events/e1"
+                     '(("Authorization" . "Bearer ya29.async-tok"))
+                     payload
+                     (lambda (r) (setq got-resp r))
+                     (lambda (e) (ert-fail (format "Unexpected error: %S" e))))))
+      (let* ((args (plist-get captured :args))
+             (sent-body (plist-get args :body)))
+        (should (eq (plist-get args :as) 'response))
+        (should (eql (plist-get args :connect-timeout) 5))
+        (should (eql (plist-get args :timeout) 30))
+        (should (eq (plist-get args :noquery) t))
+        (should (functionp (plist-get args :then)))
+        (should (functionp (plist-get args :else)))
+        (should (eq (plist-get args :body-type) 'binary))
+        (should-not (multibyte-string-p sent-body))
+        (should (equal (decode-coding-string sent-body 'utf-8) payload))
+        (should (equal (plist-get got-resp :status) 200)))))
+  ;; 2. :else with plz-error-response routes through shared classifier (404 -> :not-found, 401 -> :auth).
+  (let ((be (org-relay-gcal-create :token "ya29.async-secret"))
+        (got-ok nil)
+        (got-err nil))
+    (cl-letf (((symbol-function 'plz)
+               (lambda (_m _u &rest args)
+                 (funcall (plist-get args :else)
+                          (make-plz-error
+                           :response (make-plz-response
+                                      :status 404 :headers nil :body "{}")))
+                 nil)))
+      (org-relay-backend-get-async
+       be "missing"
+       (lambda (res) (setq got-ok res))
+       (lambda (err) (setq got-err err)))
+      (should (eq got-ok :not-found))
+      (should (null got-err)))
+    (setq got-ok nil got-err nil)
+    (cl-letf (((symbol-function 'plz)
+               (lambda (_m _u &rest args)
+                 (funcall (plist-get args :else)
+                          (make-plz-error
+                           :response (make-plz-response
+                                      :status 401 :headers nil
+                                      :body (org-relay-gcal-test--error-json
+                                             401 "Invalid Credentials" "authError"))))
+                 nil)))
+      (org-relay-backend-get-async
+       be "e1"
+       (lambda (res) (setq got-ok res))
+       (lambda (err) (setq got-err err)))
+      (should (null got-ok))
+      (should (eq (car got-err) 'org-relay-source-error))
+      (should (eq (plist-get (cddr got-err) :reason) :auth)))
+    ;; 3. :else with curl error -> :transport with zero token leak.
+    (setq got-ok nil got-err nil)
+    (cl-letf (((symbol-function 'plz)
+               (lambda (_m _u &rest args)
+                 (funcall (plist-get args :else)
+                          (make-plz-error
+                           :curl-error '(28 . "Operation timeout.")))
+                 nil)))
+      (org-relay-backend-get-async
+       be "e1"
+       (lambda (res) (setq got-ok res))
+       (lambda (err) (setq got-err err)))
+      (should (null got-ok))
+      (should (eq (car got-err) 'org-relay-source-error))
+      (should (eq (plist-get (cddr got-err) :reason) :transport))
+      (should (equal (plist-get (cddr got-err) :curl-error)
+                     '(28 . "Operation timeout.")))
+      (should-not (string-search "ya29.async-secret" (prin1-to-string got-err))))
+    ;; 4. Generic synchronous launch error -> sanitized :transport with zero token leak.
+    (setq got-ok nil got-err nil)
+    (cl-letf (((symbol-function 'plz)
+               (lambda (_m _u &rest args)
+                 (error "Plz launch failed ARGS:%S" args))))
+      (org-relay-backend-get-async
+       be "e1"
+       (lambda (res) (setq got-ok res))
+       (lambda (err) (setq got-err err)))
+      (should (null got-ok))
+      (should (eq (car got-err) 'org-relay-source-error))
+      (should (eq (plist-get (cddr got-err) :reason) :transport))
+      (should-not (string-search "ya29.async-secret" (prin1-to-string got-err)))
+      (should-not (string-search "Authorization" (prin1-to-string got-err)))))
+  ;; 5. P0-6 cancel on live process: sets sentinel to ignore, kills proc & buffer, suppresses callbacks.
+  (let* ((pbuf (generate-new-buffer " *org-relay-gcal-test-plz*"))
+         (sentinel-called nil)
+         (proc (make-pipe-process
+                :name "org-relay-gcal-test-plz"
+                :buffer pbuf
+                :noquery t
+                :sentinel (lambda (&rest _) (setq sentinel-called t))))
+         (saved-then nil)
+         (saved-else nil)
+         (cb-called nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'plz)
+                   (lambda (_m _u &rest args)
+                     (setq saved-then (plist-get args :then)
+                           saved-else (plist-get args :else))
+                     proc)))
+          (let ((cancel (org-relay-gcal--plz-request-async
+                         'get "https://www.googleapis.com/calendar/v3/calendars/primary/events"
+                         nil nil
+                         (lambda (_) (setq cb-called :ok))
+                         (lambda (_) (setq cb-called :err)))))
+            (should (functionp cancel))
+            (should (process-live-p proc))
+            (should (buffer-live-p pbuf))
+            (funcall cancel)
+            ;; Process and buffer cleaned up; original sentinel replaced with ignore.
+            (should-not (process-live-p proc))
+            (should-not (buffer-live-p pbuf))
+            (should (eq (process-sentinel proc) #'ignore))
+            (should-not sentinel-called)
+            ;; Idempotent second cancel and suppressed late callbacks.
+            (funcall cancel)
+            (funcall saved-then (make-plz-response :status 200 :body "{}"))
+            (funcall saved-else (make-plz-error :message "killed"))
+            (should (null cb-called))))
+      (when (process-live-p proc)
+        (set-process-sentinel proc #'ignore)
+        (delete-process proc))
+      (when (buffer-live-p pbuf)
+        (let (kill-buffer-query-functions)
+          (kill-buffer pbuf)))))
+  ;; 6. P0-6 cancel on already-dead process does NOT kill buffer out from under queued plz--respond.
+  (let* ((pbuf (generate-new-buffer " *org-relay-gcal-test-plz-dead*"))
+         (proc (make-pipe-process
+                :name "org-relay-gcal-test-plz-dead"
+                :buffer pbuf
+                :noquery t
+                :sentinel #'ignore))
+         (saved-then nil)
+         (cb-called nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'plz)
+                   (lambda (_m _u &rest args)
+                     (setq saved-then (plist-get args :then))
+                     proc)))
+          (let ((cancel (org-relay-gcal--plz-request-async
+                         'get "https://www.googleapis.com/calendar/v3/calendars/primary/events"
+                         nil nil
+                         (lambda (_) (setq cb-called :ok))
+                         (lambda (_) (setq cb-called :err)))))
+            ;; Simulate curl having exited before cancel runs.
+            (delete-process proc)
+            (should-not (process-live-p proc))
+            (funcall cancel)
+            ;; Buffer remains live for plz--respond's own unwind-protect cleanup.
+            (should (buffer-live-p pbuf))
+            (funcall saved-then (make-plz-response :status 200 :body "{}"))
+            (should (null cb-called))))
+      (when (buffer-live-p pbuf)
+        (let (kill-buffer-query-functions)
+          (kill-buffer pbuf))))))
+
+(ert-deftest org-relay-gcal-get-async-and-sync-http-fn-fallback ()
+  "Async `get' handles active/404/410/cancelled/errors and falls back cleanly on custom `:http-fn'."
+  ;; 1. :async-http-fn path.
+  (pcase-let*
+      ((`(,be . ,calls)
+        (org-relay-gcal-test--mock-async-backend
+         (lambda (_m path _q _h _b on-ok _on-err)
+           (funcall
+            on-ok
+            (pcase path
+              ("/calendars/primary/events/ok"
+               (org-relay-gcal-test--resp
+                200 (org-relay-gcal-test--event-json
+                     :id "ok" :etag "\"r1\"" :summary "Async Event"
+                     :start-date "2026-12-28" :end-date "2026-12-29")))
+              ("/calendars/primary/events/m404"
+               (org-relay-gcal-test--resp 404 "{}"))
+              ("/calendars/primary/events/m410"
+               (org-relay-gcal-test--resp 410 "{}"))
+              ("/calendars/primary/events/cancelled"
+               (org-relay-gcal-test--resp
+                200 (org-relay-gcal-test--event-json
+                     :id "cancelled" :status "cancelled" :summary nil)))
+              ("/calendars/primary/events/bad"
+               (org-relay-gcal-test--resp
+                400 (org-relay-gcal-test--error-json 400 "Bad ID")))
+              ("/calendars/primary/events/down"
+               (org-relay-gcal-test--resp 503 "Service Unavailable"))))
+           nil))))
+    (let (res err)
+      (org-relay-backend-get-async be "ok"
+                                   (lambda (v) (setq res v))
+                                   (lambda (e) (setq err e)))
+      (should (null err))
+      (should (org-relay-test-item-p res :remote-id "ok" :title "Async Event")))
+    (dolist (id '("m404" "m410" "cancelled"))
+      (let (res err)
+        (org-relay-backend-get-async be id
+                                     (lambda (v) (setq res v))
+                                     (lambda (e) (setq err e)))
+        (should (null err))
+        (should (eq res :not-found))))
+    ;; Invalid empty ID signals org-relay-item-error :invalid-id with 0 HTTP calls.
+    (let ((before (length (funcall calls)))
+          err)
+      (org-relay-backend-get-async be ""
+                                   (lambda (_) (ert-fail "Expected on-error"))
+                                   (lambda (e) (setq err e)))
+      (should (eq (car err) 'org-relay-item-error))
+      (should (eq (plist-get (cddr err) :reason) :invalid-id))
+      (should (= (length (funcall calls)) before)))
+    ;; 400 -> org-relay-item-error; 503 -> org-relay-source-error.
+    (let (err)
+      (org-relay-backend-get-async be "bad"
+                                   (lambda (_) (ert-fail "Expected on-error"))
+                                   (lambda (e) (setq err e)))
+      (should (eq (car err) 'org-relay-item-error))
+      (should (eq (plist-get (cddr err) :reason) :validation)))
+    (let (err)
+      (org-relay-backend-get-async be "down"
+                                   (lambda (_) (ert-fail "Expected on-error"))
+                                   (lambda (e) (setq err e)))
+      (should (eq (car err) 'org-relay-source-error))
+      (should (eq (plist-get (cddr err) :reason) :server-error))))
+  ;; 2. Custom synchronous :http-fn fallback (no :async-http-fn) works for get-async & pull-async.
+  (let ((org-relay-gcal--timezone "UTC"))
+    (pcase-let*
+        ((`(,sync-be . ,sync-calls)
+          (org-relay-gcal-test--mock-backend
+           (lambda (_m path &rest _)
+             (if (equal path "/calendars/primary/events")
+                 (org-relay-gcal-test--resp
+                  200 (org-relay-gcal-test--list-json
+                       (list (org-relay-gcal-test--event-obj
+                              :id "e1" :summary "Via sync http-fn"
+                              :start-date "2026-12-28" :end-date "2026-12-29"))))
+               (org-relay-gcal-test--resp
+                200 (org-relay-gcal-test--event-json
+                     :id "e1" :summary "Via sync http-fn"
+                     :start-date "2026-12-28" :end-date "2026-12-29"))))))
+         (got-item nil)
+         (got-pull nil))
+      (should (null (org-relay-backend-get-async
+                     sync-be "e1"
+                     (lambda (v) (setq got-item v))
+                     (lambda (e) (ert-fail (format "Unexpected error: %S" e))))))
+      (should (org-relay-test-item-p got-item :remote-id "e1" :title "Via sync http-fn"))
+      (should (null (org-relay-backend-pull-async
+                     sync-be nil
+                     (lambda (v) (setq got-pull v))
+                     (lambda (e) (ert-fail (format "Unexpected error: %S" e))))))
+      (should (eq (plist-get got-pull :kind) :delta))
+      (should (equal (mapcar #'org-relay-item-remote-id (plist-get got-pull :items))
+                     '("e1")))
+      (should (org-relay-test-calls-p (funcall sync-calls) :count 2)))))
+
+(ert-deftest org-relay-gcal-pull-async-pagination-reconcile-errors-and-overflow ()
+  "Async pull paginates, reconciles up to 25 vanished IDs, swallows item-error, and propagates source-error."
+  (let* ((org-relay-gcal--timezone "UTC")
+         (t-start (cdr (org-relay-test-time 2026 12 21 0 0)))
+         (in-s (cdr (org-relay-test-time 2026 12 28 10 0)))
+         (in-e (cdr (org-relay-test-time 2026 12 28 11 0)))
+         (tok-calls 0)
+         (seen-in-cb :unset)
+         (vanish-entries
+          (append
+           (list (list "aged" (- t-start 3600) t-start)
+                 (list "v-del" in-s in-e)
+                 (list "v-moved" in-s in-e)
+                 (list "v-bad-item" in-s in-e))
+           (cl-loop for i from 1 to 24
+                    collect (list (format "v-extra-%02d" i) in-s in-e))))
+         (cursor (list :calendar-id "primary"
+                       :event-types '("default" "outOfOffice" "fromGmail")
+                       :seen vanish-entries)))
+    (pcase-let*
+        ((`(,be . ,calls)
+          (org-relay-gcal-test--mock-async-backend
+           (lambda (_m path query _h _b on-ok _on-err)
+             (funcall
+              on-ok
+              (cond
+               ((equal path "/calendars/primary/events")
+                (pcase (cdr (assoc "pageToken" query))
+                  ('nil
+                   (org-relay-gcal-test--resp
+                    200 (org-relay-gcal-test--list-json
+                         (list (org-relay-gcal-test--event-obj
+                                :id "e1" :summary "Old E1"
+                                :start-dt "2026-12-28T10:00:00Z"
+                                :end-dt "2026-12-28T11:00:00Z")
+                               (org-relay-gcal-test--event-obj
+                                :id "e2" :status "cancelled" :summary nil))
+                         :access-role "reader"
+                         :next-page-token "p2")))
+                  ("p2"
+                   (org-relay-gcal-test--resp
+                    200 (org-relay-gcal-test--list-json
+                         (list (org-relay-gcal-test--event-obj
+                                :id "e1" :summary "New E1"
+                                :start-dt "2026-12-28T10:00:00Z"
+                                :end-dt "2026-12-28T11:00:00Z"))
+                         :access-role "reader")))))
+               ((equal path "/calendars/primary/events/v-moved")
+                (org-relay-gcal-test--resp
+                 200 (org-relay-gcal-test--event-json
+                      :id "v-moved" :summary "Moved to March"
+                      :start-dt "2027-03-10T10:00:00Z"
+                      :end-dt "2027-03-10T11:00:00Z")))
+               ((equal path "/calendars/primary/events/v-bad-item")
+                (org-relay-gcal-test--resp
+                 400 (org-relay-gcal-test--error-json 400 "Bad event id")))
+               (t
+                (org-relay-gcal-test--resp 404 "{}"))))
+             nil)
+           :token (lambda ()
+                    (setq tok-calls (1+ tok-calls))
+                    (format "ya29.pull-async-%d" tok-calls))))
+         (got-res nil))
+      (org-relay-backend-pull-async
+       be cursor
+       (lambda (res)
+         (setq seen-in-cb (gethash be org-relay-gcal--run-tokens)
+               got-res res))
+       (lambda (err) (ert-fail (format "Unexpected error: %S" err))))
+      ;; Token resolved once across 2 list pages + 25 reconcile gets = 27 calls, and cleared before on-success.
+      (should (= tok-calls 1))
+      (should (null seen-in-cb))
+      (should (null (gethash be org-relay-gcal--run-tokens)))
+      (should (org-relay-test-calls-p (funcall calls) :count 27))
+      (should (equal (mapcar #'org-relay-item-remote-id (plist-get got-res :items))
+                     '("e1" "v-moved")))
+      (should (org-relay-test-item-p (car (plist-get got-res :items))
+                :remote-id "e1" :title "New E1" :read-only-fields :all))
+      ;; e2 cancelled + v-del + 22 of the 24 v-extra (v-bad-item swallowed, v-extra-23 & 24 overflow).
+      (should (= (length (plist-get got-res :deleted-ids)) 24))
+      (should (member "e2" (plist-get got-res :deleted-ids)))
+      (should (member "v-del" (plist-get got-res :deleted-ids)))
+      (should-not (member "v-bad-item" (plist-get got-res :deleted-ids)))
+      (should (equal (mapcar #'car (plist-get (plist-get got-res :next-cursor) :seen))
+                     '("e1" "v-extra-23" "v-extra-24"))))
+    ;; Source error (500) during reconcile stops immediately, calls on-error, and clears run-tokens.
+    (pcase-let*
+        ((`(,err-be . ,err-calls)
+          (org-relay-gcal-test--mock-async-backend
+           (lambda (_m path _q _h _b on-ok _on-err)
+             (funcall
+              on-ok
+              (if (equal path "/calendars/primary/events")
+                  (org-relay-gcal-test--resp 200 (org-relay-gcal-test--list-json nil))
+                (org-relay-gcal-test--resp 500 "Backend down")))
+             nil)))
+         (got-err nil)
+         (err-cursor (list :calendar-id "primary"
+                           :event-types '("default" "outOfOffice" "fromGmail")
+                           :seen (list (list "v1" in-s in-e)
+                                       (list "v2" in-s in-e)))))
+      (org-relay-backend-pull-async
+       err-be err-cursor
+       (lambda (_) (ert-fail "Expected source error"))
+       (lambda (e) (setq got-err e)))
+      (should (eq (car got-err) 'org-relay-source-error))
+      (should (eq (plist-get (cddr got-err) :reason) :server-error))
+      ;; 1 list + 1 failing GET (v2 never attempted).
+      (should (org-relay-test-calls-p (funcall err-calls) :count 2))
+      (should (null (gethash err-be org-relay-gcal--run-tokens))))
+    ;; Pagination limit signals :pagination-limit via on-error and clears run-tokens.
+    (let ((org-relay-gcal--max-pages 3))
+      (pcase-let*
+          ((`(,lim-be . ,lim-calls)
+            (org-relay-gcal-test--mock-async-backend
+             (lambda (_m _p _q _h _b on-ok _on-err)
+               (funcall on-ok
+                        (org-relay-gcal-test--resp
+                         200 (org-relay-gcal-test--list-json
+                              nil :next-page-token "forever")))
+               nil)))
+           (got-err nil))
+        (org-relay-backend-pull-async
+         lim-be nil
+         (lambda (_) (ert-fail "Expected pagination-limit error"))
+         (lambda (e) (setq got-err e)))
+        (should (eq (car got-err) 'org-relay-source-error))
+        (should (eq (plist-get (cddr got-err) :reason) :pagination-limit))
+        (should (org-relay-test-calls-p (funcall lim-calls) :count 3))
+        (should (null (gethash lim-be org-relay-gcal--run-tokens)))))))
+
+(ert-deftest org-relay-gcal-pull-async-cancel-during-list-and-reconcile-ends-run ()
+  "Canceling `pull-async' during pagination or reconcile invokes inner cancel and `end-run'."
+  (let* ((org-relay-gcal--timezone "UTC")
+         (in-s (cdr (org-relay-test-time 2026 12 28 10 0)))
+         (in-e (cdr (org-relay-test-time 2026 12 28 11 0)))
+         (pending nil)
+         (cancelled-paths nil))
+    (pcase-let*
+        ((`(,be . ,calls)
+          (org-relay-gcal-test--mock-async-backend
+           (lambda (_m path query _h _b on-ok on-err)
+             (let ((req (list :path path :query query :ok on-ok :err on-err)))
+               (setq pending (append pending (list req)))
+               (lambda () (push path cancelled-paths))))
+           :token (lambda () "ya29.cancel-test"))))
+      ;; 1. Cancel during page 2 of events.list.
+      (let* ((cb-fired nil)
+             (cancel (org-relay-backend-pull-async
+                      be nil
+                      (lambda (_) (setq cb-fired :ok))
+                      (lambda (_) (setq cb-fired :err)))))
+        (should (functionp cancel))
+        (should (equal (gethash be org-relay-gcal--run-tokens) "ya29.cancel-test"))
+        (let ((r1 (pop pending)))
+          (funcall (plist-get r1 :ok)
+                   (org-relay-gcal-test--resp
+                    200 (org-relay-gcal-test--list-json nil :next-page-token "p2"))))
+        ;; Page 2 is now in flight; cancel it.
+        (should (= (length pending) 1))
+        (funcall cancel)
+        (should (equal cancelled-paths '("/calendars/primary/events")))
+        (should (null (gethash be org-relay-gcal--run-tokens)))
+        ;; Late response on cancelled request is ignored.
+        (let ((r2 (pop pending)))
+          (funcall (plist-get r2 :ok)
+                   (org-relay-gcal-test--resp
+                    200 (org-relay-gcal-test--list-json nil))))
+        (should (null cb-fired)))
+      ;; 2. Cancel during vanished-ID reconciliation.
+      (setq pending nil cancelled-paths nil)
+      (let* ((cb-fired nil)
+             (cursor (list :calendar-id "primary"
+                           :event-types '("default" "outOfOffice" "fromGmail")
+                           :seen (list (list "v1" in-s in-e)
+                                       (list "v2" in-s in-e)
+                                       (list "v3" in-s in-e))))
+             (cancel (org-relay-backend-pull-async
+                      be cursor
+                      (lambda (_) (setq cb-fired :ok))
+                      (lambda (_) (setq cb-fired :err)))))
+        ;; Finish events.list -> v1 reconcile GET starts.
+        (funcall (plist-get (pop pending) :ok)
+                 (org-relay-gcal-test--resp 200 (org-relay-gcal-test--list-json nil)))
+        ;; Finish v1 -> v2 reconcile GET starts.
+        (funcall (plist-get (pop pending) :ok)
+                 (org-relay-gcal-test--resp 404 "{}"))
+        (should (= (length pending) 1))
+        (should (equal (plist-get (car pending) :path) "/calendars/primary/events/v2"))
+        ;; Cancel during v2 -> inner cancel called, end-run ran, v3 never requested.
+        (funcall cancel)
+        (should (equal cancelled-paths '("/calendars/primary/events/v2")))
+        (should (null (gethash be org-relay-gcal--run-tokens)))
+        (funcall (plist-get (pop pending) :ok) (org-relay-gcal-test--resp 404 "{}"))
+        (should (null pending))
+        (should (null cb-fired)))
+      ;; 3. When caller owns begin-run/end-run, pull-async does NOT prematurely clear run-tokens.
+      (setq pending nil cancelled-paths nil)
+      (org-relay-backend-begin-run be)
+      (unwind-protect
+          (let ((done nil))
+            (org-relay-backend-pull-async
+             be nil
+             (lambda (r) (setq done r))
+             (lambda (e) (ert-fail (format "Unexpected error: %S" e))))
+            (funcall (plist-get (pop pending) :ok)
+                     (org-relay-gcal-test--resp 200 (org-relay-gcal-test--list-json nil)))
+            (should (eq (plist-get done :kind) :delta))
+            ;; Still cached because outer caller owns the run.
+            (should (equal (gethash be org-relay-gcal--run-tokens) "ya29.cancel-test")))
+        (org-relay-backend-end-run be))
+      (should (null (gethash be org-relay-gcal--run-tokens)))
+      (should (org-relay-test-calls-p (funcall calls) :count 6)))))
+
+(ert-deftest org-relay-gcal-pull-async-trampoline-constant-stack-depth ()
+  "Synchronous mock callbacks across many pages and 25 reconciles run in O(1) stack depth."
+  (let* ((org-relay-gcal--timezone "UTC")
+         (in-s (cdr (org-relay-test-time 2026 12 28 10 0)))
+         (in-e (cdr (org-relay-test-time 2026 12 28 11 0)))
+         (total-pages 60)
+         (cursor (list :calendar-id "primary"
+                       :event-types '("default" "outOfOffice" "fromGmail")
+                       :seen (cl-loop for i from 1 to 25
+                                      collect (list (format "v%02d" i) in-s in-e)))))
+    (pcase-let*
+        ((`(,be . ,calls)
+          (org-relay-gcal-test--mock-async-backend
+           (lambda (_m path query _h _b on-ok _on-err)
+             (funcall
+              on-ok
+              (if (equal path "/calendars/primary/events")
+                  (let* ((tok (cdr (assoc "pageToken" query)))
+                         (page (if tok (string-to-number tok) 1)))
+                    (org-relay-gcal-test--resp
+                     200 (org-relay-gcal-test--list-json
+                          (list (org-relay-gcal-test--event-obj
+                                 :id (format "p%02d" page)
+                                 :summary (format "Page %d" page)
+                                 :start-date "2026-12-28"
+                                 :end-date "2026-12-29"))
+                          :next-page-token (when (< page total-pages)
+                                             (number-to-string (1+ page))))))
+                (org-relay-gcal-test--resp 404 "{}")))
+             nil)))
+         (got-res nil))
+      ;; 85 sequential synchronous callbacks would blow a tight eval-depth without a trampoline.
+      (let ((max-lisp-eval-depth 250))
+        (org-relay-backend-pull-async
+         be cursor
+         (lambda (res) (setq got-res res))
+         (lambda (err) (ert-fail (format "Unexpected error: %S" err)))))
+      (should (= (length (plist-get got-res :items)) total-pages))
+      (should (= (length (plist-get got-res :deleted-ids)) 25))
+      (should (org-relay-test-calls-p (funcall calls) :count (+ total-pages 25))))))
+
+(ert-deftest org-relay-gcal-e2e-run-source-async-and-token-reuse ()
+  "End-to-end `org-relay--run-source-async' reuses one token per run and cleans up after completion."
+  (let* ((org-relay-gcal--timezone "UTC")
+         (tok-calls 0)
+         (pending nil))
+    (pcase-let*
+        ((`(,gcal-be . ,calls)
+          (org-relay-gcal-test--mock-async-backend
+           (lambda (_m path query _h _b on-ok _on-err)
+             (setq pending (append pending (list (list :path path :query query :ok on-ok))))
+             nil)
+           :token (lambda ()
+                    (setq tok-calls (1+ tok-calls))
+                    (format "ya29.e2e-async-%d" tok-calls)))))
+      (org-relay-test-with-scenario
+          (:files '(("cal.org" ""))
+           :source-name 'gcal
+           :backend gcal-be)
+        (let ((cal (org-relay-test-vault-file vault "cal.org"))
+              (report nil))
+          (setf (org-relay-source-target source) cal)
+          (org-relay--run-source-async
+           source
+           :on-done (lambda (r) (setq report r)))
+          ;; Page 1 -> Page 2.
+          (should (= (length pending) 1))
+          (funcall (plist-get (pop pending) :ok)
+                   (org-relay-gcal-test--resp
+                    200 (org-relay-gcal-test--list-json
+                         (list (org-relay-gcal-test--event-obj
+                                :id "ev-1" :summary "Async Standup"
+                                :start-date "2026-12-28" :end-date "2026-12-29"))
+                         :next-page-token "p2")))
+          (should (= (length pending) 1))
+          (funcall (plist-get (pop pending) :ok)
+                   (org-relay-gcal-test--resp
+                    200 (org-relay-gcal-test--list-json
+                         (list (org-relay-gcal-test--event-obj
+                                :id "ev-2" :summary "Async Retro"
+                                :start-date "2026-12-29" :end-date "2026-12-30")))))
+          (should (org-relay-test-report-p report
+                    :source-name 'gcal
+                    :clean t
+                    :op-counts '(:import 2)
+                    :applied-count 2))
+          (should (= tok-calls 1))
+          (should (null (gethash gcal-be org-relay-gcal--run-tokens)))
+          (should (org-relay-test-calls-p (funcall calls)
+                    :count 2
+                    :nth '(0 :authorization "Bearer ya29.e2e-async-1")
+                    :nth '(1 :authorization "Bearer ya29.e2e-async-1")))
+          (should (org-relay-test-heading-p (list cal :title "Async Standup")
+                    :relay-ref "gcal/ev-1"))
+          (should (org-relay-test-heading-p (list cal :title "Async Retro")
+                    :relay-ref "gcal/ev-2")))))))
+
 (provide 'org-relay-gcal-test)
 
 ;;; org-relay-gcal-test.el ends here

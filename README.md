@@ -32,7 +32,10 @@ source after `org-relay` loads:
 
 Pass `:token` as a zero-argument function reading `getenv`, `auth-source`, or a
 token-refresh command so tokens stay out of your init file and printed struct
-values.
+values. During a sync run (`org-relay-backend-begin-run` through
+`org-relay-backend-end-run`), the backend caches the resolved token for the run
+in a module-private weak-key table; standalone `org-relay-backend-get` calls
+still evaluate `:token` per request.
 
 Run `M-x org-relay-dry-run` to preview imports and updates before modifying
 files, then run `M-x org-relay-sync-all` to sync. Add
@@ -85,6 +88,10 @@ list and optional `org-trigger-hook` wiring.
 - Deleting a standalone event sends `DELETE`; deleting a single recurring
   instance (detected from `recurringEventId` via `GET`) sends `PATCH` with
   `{"status":"cancelled"}`
+- `org-relay-backend-pull-async` and `org-relay-backend-get-async` perform
+  non-blocking reads through `plz` with explicit connect (`5s`) and request
+  (`30s`) timeouts and `:noquery t`, enabling `org-relay-sync-all-async` and
+  `org-relay-auto-sync-mode`
 
 ## Development
 
